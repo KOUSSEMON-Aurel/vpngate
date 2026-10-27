@@ -153,10 +153,22 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "w":
 		m.workingOnly = !m.workingOnly
 	case "s":
-		m.sortMode = (m.sortMode + 1) % 3
+		m.sortMode = (m.sortMode + 1) % 4
 		// Re-derive the order immediately instead of waiting for the next
 		// probe round; an explicit user sort wins over the freeze.
 		m.orderRound = ^uint64(0)
+	case "o", "O":
+		// OC checks only make sense through an active VPN tunnel: opencode.ai
+		// rate-limits by exit IP, so checking from your local IP just measures
+		// your own quota and always shows red. The check runs automatically via
+		// verifyTunnel once a tunnel is established.
+		if m.connect != nil && m.connect.connected {
+			// Connected: re-check through the live tunnel.
+			return m, m.triggerOpenCodeCheck(m.connect.server.HostName)
+		}
+		m.blockMsg = "OpenCode checks run through the VPN tunnel — connect to a server first (Enter)"
+
+
 	case "r":
 		m.monitor.ForceRound()
 	case "x", "K":

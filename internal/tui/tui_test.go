@@ -9,6 +9,7 @@ import (
 
 	"github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/davegallant/vpngate/pkg/opencode"
 	"github.com/davegallant/vpngate/pkg/vpn"
 	"github.com/muesli/termenv"
 )
@@ -134,10 +135,11 @@ func TestViewRendersStatusAndFooter(t *testing.T) {
 		results: map[string]vpn.ProbeResult{
 			"a": {Status: vpn.ProbeWorking, LatencyMs: 42},
 		},
+		ocResults:  map[string]opencode.Result{},
 		mode:       ModeBrowse,
 		round:      3,
 		cursorHost: "a",
-		width:      100,
+		width:      160,
 		height:     24,
 		quitting:   false,
 	}
@@ -1087,3 +1089,93 @@ func TestSortModes(t *testing.T) {
 	m.orderRound = ^uint64(0)
 	want("c", "a", "b")
 }
+
+func TestOpenCodeBadgeAndDetail(t *testing.T) {
+	usableRes := opencode.Result{Status: opencode.StatusUsable, LatencyMs: 45, CheckedAt: time.Now()}
+	limitedRes := opencode.Result{Status: opencode.StatusLimited, LatencyMs: 50, CheckedAt: time.Now()}
+	unknownRes := opencode.Result{Status: opencode.StatusUnknown}
+
+	assertBadgeUsable := ocBadge(usableRes)
+	if !strings.Contains(assertBadgeUsable, "● OK") {
+		t.Errorf("expected usable badge to contain ● OK, got %q", assertBadgeUsable)
+	}
+
+	assertBadgeLimited := ocBadge(limitedRes)
+	if !strings.Contains(assertBadgeLimited, "✕ 429") {
+		t.Errorf("expected limited badge to contain ✕ 429, got %q", assertBadgeLimited)
+	}
+
+	assertBadgeUnknown := ocBadge(unknownRes)
+	if !strings.Contains(assertBadgeUnknown, "-") {
+		t.Errorf("expected unknown badge to contain -, got %q", assertBadgeUnknown)
+	}
+
+	m := &model{
+		servers: []vpn.Server{testServer("node1")},
+		ocResults: map[string]opencode.Result{
+			"node1": usableRes,
+		},
+		results: map[string]vpn.ProbeResult{
+			"node1": {Status: vpn.ProbeWorking, LatencyMs: 40},
+		},
+	}
+	detail := m.ocDetailString("node1")
+	if !strings.Contains(detail, "usable") {
+		t.Errorf("expected detail to contain usable, got %q", detail)
+	}
+}
+
+func TestOpenCodeSortAndFilter(t *testing.T) {
+	s1 := testServer("node1")
+	s2 := testServer("node2")
+	m := &model{
+		servers: []vpn.Server{s1, s2},
+		results: map[string]vpn.ProbeResult{
+			"node1": {Status: vpn.ProbeWorking, LatencyMs: 100},
+			"node2": {Status: vpn.ProbeWorking, LatencyMs: 50},
+		},
+		ocResults: map[string]opencode.Result{
+			"node1": {Status: opencode.StatusUsable, CheckedAt: time.Now()},
+			"node2": {Status: opencode.StatusLimited, CheckedAt: time.Now()},
+		},
+		mode:       ModeBrowse,
+		sortMode:   sortModeOpenCode,
+		round:      1,
+		orderRound: ^uint64(0),
+	}
+
+	// In sortModeOpenCode, node1 (usable) must come before node2 even though node2 has lower ping
+	servers := m.displayServers()
+	if len(servers) != 2 || servers[0].HostName != "node1" {
+		t.Errorf("expected node1 first under sortModeOpenCode, got %+v", servers)
+	}
+
+	// Filter by "oc" must keep only node1
+	m.filter = "oc"
+	filtered := m.displayServers()
+	if len(filtered) != 1 || filtered[0].HostName != "node1" {
+		t.Errorf("expected only node1 when filtering by 'oc', got %+v", filtered)
+	}
+}
+
+func TestOpenCodeApplyConnLine(t *testing.T) {
+	s := testServer("target-relay")
+	m := &model{
+		servers:   []vpn.Server{s},
+		ocResults: make(map[string]opencode.Result),
+		connect:   &connectState{server: s},
+	}
+
+	m.applyConnLine("[vpngate] opencode: usable (45ms)")
+	res, ok := m.ocResults["target-relay"]
+	if !ok || res.Status != opencode.StatusUsable {
+		t.Errorf("expected target-relay to be marked usable, got %+v", res)
+	}
+
+	m.applyConnLine("[vpngate] opencode: limit reached (429)")
+	res = m.ocResults["target-relay"]
+	if res.Status != opencode.StatusLimited {
+		t.Errorf("expected target-relay to be marked limited, got %+v", res)
+	}
+}
+

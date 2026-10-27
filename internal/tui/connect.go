@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/davegallant/vpngate/pkg/opencode"
 	"github.com/davegallant/vpngate/pkg/vpn"
 )
 
@@ -184,6 +185,30 @@ func (m *model) applyConnLine(line string) {
 		if ip, cc, geo, ok := parseExitLine(strings.TrimPrefix(line, "[vpngate] exit: ")); ok {
 			cs.exitIP, cs.exitCC, cs.exitGeo = ip, cc, geo
 			m.globeDirty = true
+		}
+	case strings.HasPrefix(line, "[vpngate] opencode: "):
+		rest := strings.TrimPrefix(line, "[vpngate] opencode: ")
+		host := cs.server.HostName
+		if strings.HasPrefix(rest, "usable") {
+			res := opencode.Result{
+				Status:    opencode.StatusUsable,
+				Detail:    rest,
+				CheckedAt: time.Now(),
+			}
+			m.ocResults[host] = res
+			if m.ocChecker != nil {
+				m.ocChecker.Set(host, res)
+			}
+		} else if strings.HasPrefix(rest, "limit reached") {
+			res := opencode.Result{
+				Status:    opencode.StatusLimited,
+				Detail:    rest,
+				CheckedAt: time.Now(),
+			}
+			m.ocResults[host] = res
+			if m.ocChecker != nil {
+				m.ocChecker.Set(host, res)
+			}
 		}
 	case strings.Contains(line, "tunnel dropped"):
 		cs.connected = false

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/davegallant/vpngate/pkg/opencode"
 	"github.com/davegallant/vpngate/pkg/vpn"
 )
 
@@ -47,6 +48,8 @@ type Options struct {
 	// KillSwitch, when non-nil, tracks whether the fail-safe kill switch is
 	// active. Toggled with the x or K keys.
 	KillSwitch *atomic.Bool
+	// OpenCodeChecker, when non-nil, tracks OpenCode free model availability.
+	OpenCodeChecker *opencode.Checker
 }
 
 // connMsg streams one output line from an in-TUI connection, or marks its
@@ -78,6 +81,11 @@ type statusMsg struct {
 	results map[string]vpn.ProbeResult
 }
 
+type ocResultMsg struct {
+	host   string
+	result opencode.Result
+}
+
 type tickMsg struct{}
 
 // model is the bubbletea state machine backing the TUI.
@@ -85,6 +93,8 @@ type model struct {
 	servers     []vpn.Server
 	monitor     *vpn.Monitor
 	results     map[string]vpn.ProbeResult
+	ocChecker   *opencode.Checker
+	ocResults   map[string]opencode.Result
 	round       uint64
 	cursorHost  string
 	offset      int
@@ -137,7 +147,7 @@ type model struct {
 	blockMsg string
 	// sortMode cycles the list ordering with the s key: default (working
 	// relays first by real latency), then the latency/score match in
-	// ascending and descending order.
+	// ascending and descending order, and opencode-usable first.
 	sortMode int
 }
 
@@ -146,6 +156,7 @@ const (
 	sortModeDefault = iota
 	sortModeBest    // latency/score ascending: best relays first
 	sortModeWorst   // latency/score descending: worst relays first
+	sortModeOpenCode // opencode free models usable first
 )
 
 func sortModeName(mode int) string {
@@ -154,6 +165,8 @@ func sortModeName(mode int) string {
 		return "best"
 	case sortModeWorst:
 		return "worst"
+	case sortModeOpenCode:
+		return "opencode"
 	}
 	return "default"
 }
@@ -186,6 +199,7 @@ var (
 // Column widths for the fixed-width fields; the hostname takes the rest.
 const (
 	colStatusW   = 12 // "unreachable" + space
+	colOCW       = 6  // "● OK " + space
 	colLatencyW  = 9  // "2414ms" + space
 	colScoreW    = 8
 	colCountryW  = 13 // flag (2) + space + 9 runes + space

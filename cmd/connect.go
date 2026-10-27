@@ -23,6 +23,7 @@ import (
 	"github.com/davegallant/vpngate/internal/tui"
 	"github.com/davegallant/vpngate/pkg/daemon"
 	"github.com/davegallant/vpngate/pkg/killswitch"
+	"github.com/davegallant/vpngate/pkg/opencode"
 	"github.com/davegallant/vpngate/pkg/vpn"
 	"github.com/spf13/cobra"
 )
@@ -214,7 +215,10 @@ var connectCmd = &cobra.Command{
 			}
 
 			log.Info().Msgf("Connecting to %s (%s) in %s", serverSelected.HostName, serverSelected.IPAddr, serverSelected.CountryLong)
-			err = connectWithRetry(cmd.Context(), orderedCandidates(*vpnServers, serverSelected, probeResults), nil, tunnelHealthFromFlag(), ks)
+			cliEmit := func(msg string) {
+				log.Info().Msg(msg)
+			}
+			err = connectWithRetry(cmd.Context(), orderedCandidates(*vpnServers, serverSelected, probeResults), cliEmit, tunnelHealthFromFlag(), ks)
 
 			if !flagReconnect {
 				if err != nil {
@@ -612,7 +616,7 @@ type ipwhoResult struct {
 
 // geoClient is shared by the tunnel checks (verifyTunnel and the health
 // monitor both need a client; a slow response must never block the other).
-var geoHTTPClient = &http.Client{Timeout: 12 * time.Second}
+var geoHTTPClient = &http.Client{Timeout: 20 * time.Second}
 
 // verifyTunnel performs an end-to-end check once a tunnel is up: an HTTPS
 // fetch that exercises DNS resolution and egress through the tunnel, the
@@ -626,8 +630,17 @@ func verifyTunnel(emit func(string)) {
 	}
 
 	start := time.Now()
-	if err := tunnelHealthCheck(); err != nil {
-		emit(fmt.Sprintf("[vpngate] WARNING: tunnel check failed: no HTTPS through the tunnel (%v)", err))
+	var checkErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			time.Sleep(1 * time.Second)
+		}
+		if checkErr = tunnelHealthCheck(); checkErr == nil {
+			break
+		}
+	}
+	if checkErr != nil {
+		emit(fmt.Sprintf("[vpngate] WARNING: tunnel check failed: no HTTPS through the tunnel (%v)", checkErr))
 		return
 	}
 	ms := time.Since(start).Milliseconds()
@@ -636,48 +649,63 @@ func verifyTunnel(emit func(string)) {
 	// api4.ipify.org answers only over IPv4, so the exit IP reported is
 	// the IPv4 tunnel exit regardless of host IPv6 configuration.
 	ipResp, err := geoHTTPClient.Get("https://api4.ipify.org")
-	if err != nil || ipResp.StatusCode != http.StatusOK {
-		return
-	}
-	ip, _ := io.ReadAll(io.LimitReader(ipResp.Body, 64))
-	_ = ipResp.Body.Close()
-	exitIP := strings.TrimSpace(string(ip))
-	if exitIP == "" {
-		return
-	}
-	emit(fmt.Sprintf("[vpngate] exit IP: %s", exitIP))
+	if err == nil && ipResp.StatusCode == http.StatusOK {
+		ip, _ := io.ReadAll(io.LimitReader(ipResp.Body, 64))
+		_ = ipResp.Body.Close()
+		exitIP := strings.TrimSpace(string(ip))
+		if exitIP != "" {
+			emit(fmt.Sprintf("[vpngate] exit IP: %s", exitIP))
 
-	geoResp, err := geoHTTPClient.Get("https://ipwho.is/" + exitIP)
-	if err != nil {
-		emit(fmt.Sprintf("[vpngate] WARNING: exit geolocation failed (%v)", err))
-	} else if geoResp.StatusCode != http.StatusOK {
-		emit(fmt.Sprintf("[vpngate] WARNING: exit geolocation returned HTTP %d", geoResp.StatusCode))
-		_ = geoResp.Body.Close()
-	} else {
-		var g ipwhoResult
-		if jsonErr := json.NewDecoder(io.LimitReader(geoResp.Body, 4096)).Decode(&g); jsonErr == nil && g.CountryCode != "" {
-			payload := fmt.Sprintf("%s · %s %s", g.IP, strings.ToUpper(g.CountryCode), g.Country)
-			if g.City != "" {
-				payload += " " + g.City
+			geoResp, err := geoHTTPClient.Get("https://ipwho.is/" + exitIP)
+			if err != nil {
+				emit(fmt.Sprintf("[vpngate] WARNING: exit geolocation failed (%v)", err))
+			} else if geoResp.StatusCode != http.StatusOK {
+				emit(fmt.Sprintf("[vpngate] WARNING: exit geolocation returned HTTP %d", geoResp.StatusCode))
+				_ = geoResp.Body.Close()
+			} else {
+				var g ipwhoResult
+				if jsonErr := json.NewDecoder(io.LimitReader(geoResp.Body, 4096)).Decode(&g); jsonErr == nil && g.CountryCode != "" {
+					payload := fmt.Sprintf("%s · %s %s", g.IP, strings.ToUpper(g.CountryCode), g.Country)
+					if g.City != "" {
+						payload += " " + g.City
+					}
+					emit("[vpngate] exit: " + payload)
+				}
+				_ = geoResp.Body.Close()
 			}
-			emit("[vpngate] exit: " + payload)
 		}
-		_ = geoResp.Body.Close()
 	}
 
 	// IPv6 egress is not routed through the tunnel: if the host can still
 	// reach the internet over IPv6, browsers will bypass the VPN entirely.
 	// The client config black-holes IPv6 (route-ipv6 ::/0); this check
 	// flags the leak when that black-hole did not take effect.
-	v6Resp, err := geoHTTPClient.Get("https://api6.ipify.org")
-	if err != nil || v6Resp.StatusCode != http.StatusOK {
-		return
+	v6Client := &http.Client{Timeout: 3 * time.Second}
+	if v6Resp, err := v6Client.Get("https://api6.ipify.org"); err == nil {
+		if v6Resp.StatusCode == http.StatusOK {
+			v6IP, _ := io.ReadAll(io.LimitReader(v6Resp.Body, 64))
+			if s := strings.TrimSpace(string(v6IP)); s != "" {
+				emit(fmt.Sprintf("[vpngate] WARNING: IPv6 egress active (%s) — traffic can bypass the tunnel; disable IPv6 for full protection", s))
+			}
+		}
+		_ = v6Resp.Body.Close()
 	}
-	v6IP, _ := io.ReadAll(io.LimitReader(v6Resp.Body, 64))
-	_ = v6Resp.Body.Close()
-	if strings.TrimSpace(string(v6IP)) != "" {
-		emit(fmt.Sprintf("[vpngate] WARNING: IPv6 egress active (%s) — traffic can bypass the tunnel; disable IPv6 for full protection", strings.TrimSpace(string(v6IP))))
-	}
+
+	// Verify whether OpenCode free AI is usable through this relay concurrently
+	// so slow exit geolocation does not delay the AI availability check.
+	go func() {
+		emit("[vpngate] checking opencode free models...")
+		ocCtx, ocCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer ocCancel()
+		ocRes := opencode.ProbeEndpoint(ocCtx, geoHTTPClient, "")
+		if ocRes.Status == opencode.StatusUsable {
+			emit(fmt.Sprintf("[vpngate] opencode: usable (%dms)", ocRes.LatencyMs))
+		} else if ocRes.Status == opencode.StatusLimited {
+			emit("[vpngate] opencode: limit reached (429)")
+		} else {
+			emit(fmt.Sprintf("[vpngate] opencode: %s (%s)", ocRes.Status, ocRes.Detail))
+		}
+	}()
 }
 
 // orderedCandidates returns the servers in connection attempt order: the

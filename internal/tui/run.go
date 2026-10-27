@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"github.com/charmbracelet/bubbletea"
-
+	"github.com/davegallant/vpngate/pkg/opencode"
 	"github.com/davegallant/vpngate/pkg/vpn"
 )
 
@@ -21,10 +21,18 @@ func Run(ctx context.Context, opts Options) (vpn.Server, bool, error) {
 	mon.Start()
 	defer mon.Stop()
 
+	ocChecker := opts.OpenCodeChecker
+	if ocChecker == nil {
+		ocChecker = opencode.NewChecker()
+	}
+	ocResults := ocChecker.GetAll()
+
 	m := &model{
 		servers:     opts.Servers,
 		monitor:     mon,
 		results:     make(map[string]vpn.ProbeResult),
+		ocChecker:   ocChecker,
+		ocResults:   ocResults,
 		mode:        opts.Mode,
 		watch:       opts.Watch,
 		ctx:         ctx,
@@ -185,6 +193,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case geoMsg:
 		m.geo = geoInfo(msg)
 		m.globeDirty = true
+		return m, m.tickIfNeeded()
+
+	case ocResultMsg:
+		m.ocResults[msg.host] = msg.result
 		return m, m.tickIfNeeded()
 
 	case connMsg:
