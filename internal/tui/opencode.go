@@ -8,6 +8,7 @@ import (
 
 	"github.com/charmbracelet/bubbletea"
 	"github.com/davegallant/vpngate/pkg/opencode"
+	"github.com/davegallant/vpngate/pkg/vpn"
 )
 
 // ocBadge renders a compact badge for table rows.
@@ -54,8 +55,11 @@ func (m *model) ocDetailString(host string) string {
 	}
 }
 
-// triggerOpenCodeCheck begins an asynchronous OpenCode test for the given host.
-func (m *model) triggerOpenCodeCheck(host string) tea.Cmd {
+// triggerOpenCodeCheck begins an asynchronous OpenCode test for the given server.
+// If useDocker is true, it executes inside an isolated Docker container with zero impact on the host network.
+// If useDocker is false, it routes through the currently connected VPN tunnel.
+func (m *model) triggerOpenCodeCheck(s vpn.Server, useDocker bool) tea.Cmd {
+	host := s.HostName
 	if m.ocChecker == nil {
 		m.ocChecker = opencode.NewChecker()
 	}
@@ -64,42 +68,48 @@ func (m *model) triggerOpenCodeCheck(host string) tea.Cmd {
 		CheckedAt: time.Now(),
 	}
 	checker := m.ocChecker
+	cfg := s.OpenVpnConfigData
 	return func() tea.Msg {
-		// Use standard client with timeout
-		client := &http.Client{Timeout: 15 * time.Second}
-		res := checker.CheckHost(context.Background(), client, host)
+		var res opencode.Result
+		if useDocker {
+			res = opencode.CheckServerDocker(context.Background(), cfg)
+			checker.Set(host, res)
+		} else {
+			client := &http.Client{Timeout: 15 * time.Second}
+			res = checker.CheckHost(context.Background(), client, host)
+		}
 		return ocResultMsg{host: host, result: res}
 	}
 }
 
-// triggerOpenCodeCheckAll queues a check for every host in the list.
-// Checks run concurrently in separate goroutines; the Checker's MinCheckInterval
-// throttle serializes the actual HTTP requests to opencode.ai so we don't
-// hammer the endpoint regardless of how many nodes are in the list.
-func (m *model) triggerOpenCodeCheckAll(hosts []string) tea.Cmd {
-	if len(hosts) == 0 {
+// triggerOpenCodeCheckAll queues checks for all provided servers.
+func (m *model) triggerOpenCodeCheckAll(servers []vpn.Server, useDocker bool) tea.Cmd {
+	if len(servers) == 0 {
 		return nil
 	}
 	if m.ocChecker == nil {
 		m.ocChecker = opencode.NewChecker()
 	}
-	// Mark all as checking immediately so the UI shows activity.
-	for _, h := range hosts {
-		if r, ok := m.ocResults[h]; !ok || r.Status == opencode.StatusUnknown {
-			m.ocResults[h] = opencode.Result{
-				Status:    opencode.StatusChecking,
-				CheckedAt: time.Now(),
-			}
+	for _, s := range servers {
+		m.ocResults[s.HostName] = opencode.Result{
+			Status:    opencode.StatusChecking,
+			CheckedAt: time.Now(),
 		}
 	}
 	checker := m.ocChecker
-	cmds := make([]tea.Cmd, len(hosts))
-	for i, h := range hosts {
-		host := h // capture
+	cmds := make([]tea.Cmd, len(servers))
+	for i, s := range servers {
+		srv := s // capture
 		cmds[i] = func() tea.Msg {
-			client := &http.Client{Timeout: 15 * time.Second}
-			res := checker.CheckHost(context.Background(), client, host)
-			return ocResultMsg{host: host, result: res}
+			var res opencode.Result
+			if useDocker {
+				res = opencode.CheckServerDocker(context.Background(), srv.OpenVpnConfigData)
+				checker.Set(srv.HostName, res)
+			} else {
+				client := &http.Client{Timeout: 15 * time.Second}
+				res = checker.CheckHost(context.Background(), client, srv.HostName)
+			}
+			return ocResultMsg{host: srv.HostName, result: res}
 		}
 	}
 	return tea.Batch(cmds...)

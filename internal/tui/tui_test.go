@@ -1179,3 +1179,30 @@ func TestOpenCodeApplyConnLine(t *testing.T) {
 	}
 }
 
+func TestOpenCodeKeys(t *testing.T) {
+	s := testServer("test-server")
+	m := &model{
+		servers:   []vpn.Server{s},
+		results:   map[string]vpn.ProbeResult{"test-server": {Status: vpn.ProbeWorking}},
+		ocResults: make(map[string]opencode.Result),
+		mode:      ModeBrowse,
+	}
+
+	// 'o' triggers check on selected server
+	_, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'o'}})
+	if cmd == nil && !opencode.HasDocker() {
+		// Expected if docker not installed
+	} else if cmd == nil {
+		t.Error("expected non-nil cmd from 'o' key")
+	}
+
+	// 'O' triggers batch check on working servers
+	_, cmdAll := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}})
+	if cmdAll == nil && !opencode.HasDocker() {
+		// Expected if docker not installed
+	} else if cmdAll == nil {
+		t.Error("expected non-nil cmd from 'O' key")
+	}
+}
+
+

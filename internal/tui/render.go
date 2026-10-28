@@ -628,7 +628,7 @@ func (m *model) footer(w int) string {
 			b.WriteString("  [enter] connect")
 		}
 		b.WriteString("  [w] working-only")
-		b.WriteString("  [o] check oc (via tunnel)")
+		b.WriteString("  [o/O] check oc")
 		fmt.Fprintf(&b, "  [s] sort: %s", sortModeName(m.sortMode))
 		if m.killSwitch != nil {
 			if m.killSwitch.Load() {

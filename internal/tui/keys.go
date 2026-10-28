@@ -2,6 +2,7 @@ package tui
 
 import (
 	"github.com/charmbracelet/bubbletea"
+	"github.com/davegallant/vpngate/pkg/opencode"
 	"github.com/davegallant/vpngate/pkg/vpn"
 )
 
@@ -157,16 +158,44 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// Re-derive the order immediately instead of waiting for the next
 		// probe round; an explicit user sort wins over the freeze.
 		m.orderRound = ^uint64(0)
-	case "o", "O":
-		// OC checks only make sense through an active VPN tunnel: opencode.ai
-		// rate-limits by exit IP, so checking from your local IP just measures
-		// your own quota and always shows red. The check runs automatically via
-		// verifyTunnel once a tunnel is established.
-		if m.connect != nil && m.connect.connected {
-			// Connected: re-check through the live tunnel.
-			return m, m.triggerOpenCodeCheck(m.connect.server.HostName)
+	case "o":
+		list := m.displayServers()
+		if len(list) == 0 {
+			return m, m.tickIfNeeded()
 		}
-		m.blockMsg = "OpenCode checks run through the VPN tunnel — connect to a server first (Enter)"
+		s := list[m.cursorIndex()]
+		if m.connect != nil && m.connect.connected {
+			// Connected: re-check current relay through the live tunnel.
+			return m, m.triggerOpenCodeCheck(m.connect.server, false)
+		}
+		if opencode.HasDocker() {
+			// Not connected: check node under cursor in isolated Docker container.
+			return m, m.triggerOpenCodeCheck(s, true)
+		}
+		m.blockMsg = "Docker is required for background checks, or connect first (Enter)"
+		return m, m.tickIfNeeded()
+
+	case "O":
+		// Shift+O: check all reachable/working relays via isolated Docker.
+		list := m.displayServers()
+		if len(list) == 0 {
+			return m, m.tickIfNeeded()
+		}
+		useDocker := (m.connect == nil || !m.connect.connected)
+		if useDocker && !opencode.HasDocker() {
+			m.blockMsg = "Docker is required for batch background checks (Shift+O)"
+			return m, m.tickIfNeeded()
+		}
+		workingServers := make([]vpn.Server, 0, len(list))
+		for _, s := range list {
+			if res, ok := m.results[s.HostName]; ok && res.Status == vpn.ProbeWorking {
+				workingServers = append(workingServers, s)
+			}
+		}
+		if len(workingServers) == 0 {
+			workingServers = list
+		}
+		return m, m.triggerOpenCodeCheckAll(workingServers, useDocker)
 
 
 	case "r":

@@ -3,11 +3,13 @@ package opencode
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -133,6 +135,124 @@ func ProbeEndpoint(ctx context.Context, client *http.Client, endpoint string) Re
 	return Result{
 		Status:    StatusError,
 		Detail:    fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(bodyStr)),
+		LatencyMs: latency,
+		CheckedAt: time.Now(),
+	}
+}
+
+// HasDocker reports whether Docker is available and responsive on the system.
+func HasDocker() bool {
+	cmd := osexec.Command("docker", "info")
+	return cmd.Run() == nil
+}
+
+// CheckServerDocker probes OpenCode inside an isolated Docker container for a given OpenVPN config.
+// The host's network and routing tables remain completely untouched.
+func CheckServerDocker(ctx context.Context, configBase64 string) Result {
+	if configBase64 == "" {
+		return Result{Status: StatusError, Detail: "no openvpn config", CheckedAt: time.Now()}
+	}
+
+	decoded, err := base64.StdEncoding.DecodeString(configBase64)
+	if err != nil {
+		return Result{Status: StatusError, Detail: "config decode error", CheckedAt: time.Now()}
+	}
+
+	tmpFile, err := os.CreateTemp("", "vpngate-test-*.ovpn")
+	if err != nil {
+		return Result{Status: StatusError, Detail: err.Error(), CheckedAt: time.Now()}
+	}
+	defer func() { _ = os.Remove(tmpFile.Name()) }()
+
+	if _, err := tmpFile.Write(decoded); err != nil {
+		_ = tmpFile.Close()
+		return Result{Status: StatusError, Detail: err.Error(), CheckedAt: time.Now()}
+	}
+	_ = tmpFile.Close()
+
+	script := `
+openvpn --config /etc/openvpn/client.ovpn --verb 3 --data-ciphers AES-128-CBC > /tmp/vpn.log 2>&1 &
+for i in $(seq 1 10); do
+    if grep -q "Initialization Sequence Completed" /tmp/vpn.log 2>/dev/null; then break; fi
+    sleep 1
+done
+if ! grep -q "Initialization Sequence Completed" /tmp/vpn.log 2>/dev/null; then
+    echo "FAIL_TUNNEL"
+    exit 1
+fi
+EXIT_IP=$(curl -s --max-time 5 https://api4.ipify.org)
+echo "EXIT_IP:$EXIT_IP"
+RESP=$(curl -s --max-time 8 -w "\nSTATUS:%{http_code}" -X POST "https://opencode.ai/inference/openai/v1/chat/completions" \
+  -H "Content-Type: application/json" \
+  -H "User-Agent: opencode/1.19.4" \
+  -d '{"model":"big-pickle","messages":[{"role":"user","content":"ping"}],"max_tokens":1}')
+echo "$RESP"
+`
+
+	start := time.Now()
+	timeoutCtx, cancel := context.WithTimeout(ctx, 22*time.Second)
+	defer cancel()
+
+	cmd := osexec.CommandContext(timeoutCtx, "docker", "run", "--rm",
+		"--cap-add=NET_ADMIN",
+		"--device", "/dev/net/tun",
+		"--dns", "8.8.8.8",
+		"-v", tmpFile.Name()+":/etc/openvpn/client.ovpn:ro",
+		"vpngate-tester",
+		"sh", "-c", script,
+	)
+
+	out, err := cmd.CombinedOutput()
+	latency := int(time.Since(start).Milliseconds())
+
+	outStr := string(out)
+	if err != nil && !strings.Contains(outStr, "STATUS:") {
+		if timeoutCtx.Err() != nil {
+			return Result{Status: StatusError, Detail: "timeout (22s)", LatencyMs: latency, CheckedAt: time.Now()}
+		}
+		return Result{Status: StatusError, Detail: "tunnel failed", LatencyMs: latency, CheckedAt: time.Now()}
+	}
+
+	exitIP := ""
+	statusCode := ""
+	body := ""
+	for _, line := range strings.Split(outStr, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "EXIT_IP:") {
+			exitIP = strings.TrimPrefix(line, "EXIT_IP:")
+		} else if strings.HasPrefix(line, "STATUS:") {
+			statusCode = strings.TrimPrefix(line, "STATUS:")
+		} else if line != "" && !strings.Contains(line, "DEPRECATED OPTION") {
+			body = line
+		}
+	}
+
+	if statusCode == "200" {
+		return Result{
+			Status:    StatusUsable,
+			Detail:    fmt.Sprintf("free AI usable (%s)", exitIP),
+			LatencyMs: latency,
+			CheckedAt: time.Now(),
+		}
+	} else if statusCode == "429" || strings.Contains(body, "FreeUsageLimitError") {
+		return Result{
+			Status:    StatusLimited,
+			Detail:    fmt.Sprintf("limit reached 429 (%s)", exitIP),
+			LatencyMs: latency,
+			CheckedAt: time.Now(),
+		}
+	} else if statusCode == "403" {
+		return Result{
+			Status:    StatusBlocked,
+			Detail:    fmt.Sprintf("Cloudflare 403 (%s)", exitIP),
+			LatencyMs: latency,
+			CheckedAt: time.Now(),
+		}
+	}
+
+	return Result{
+		Status:    StatusError,
+		Detail:    fmt.Sprintf("HTTP %s", statusCode),
 		LatencyMs: latency,
 		CheckedAt: time.Now(),
 	}
