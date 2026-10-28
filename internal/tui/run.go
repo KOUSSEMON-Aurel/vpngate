@@ -200,7 +200,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.tickIfNeeded()
 
 	case connMsg:
-		if m.connect == nil {
+		if m.connect == nil || (msg.id != 0 && msg.id != m.connID) {
 			return m, m.tickIfNeeded()
 		}
 		if msg.done {

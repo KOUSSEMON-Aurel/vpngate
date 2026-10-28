@@ -32,6 +32,11 @@ func (m *model) startConnect() tea.Cmd {
 	}
 	server := list[m.cursorIndex()]
 
+	// If already connected to this server and active, keep it.
+	if m.connect != nil && m.connect.server.HostName == server.HostName && !m.connect.canceled && m.connect.err == nil {
+		return nil
+	}
+
 	m.stopConnect()
 
 	// While a tunnel is up, probe rounds would run THROUGH it: every
@@ -43,6 +48,12 @@ func (m *model) startConnect() tea.Cmd {
 		m.monitor.Pause()
 	}
 
+	m.connID++
+	thisID := m.connID
+	oldWait := m.connWait
+	doneChan := make(chan struct{})
+	m.connWait = doneChan
+
 	connCtx, cancel := context.WithCancel(m.ctx)
 	pipe := make(chan connMsg, 256)
 	m.connect = &connectState{server: server}
@@ -53,23 +64,31 @@ func (m *model) startConnect() tea.Cmd {
 	m.spin = 0
 
 	go func() {
+		defer close(doneChan)
+		if oldWait != nil {
+			// Wait for the previous connection to completely terminate before
+			// starting openvpn, preventing conflicting routes or zombie processes.
+			select {
+			case <-oldWait:
+			case <-connCtx.Done():
+				return
+			}
+		}
+
 		emit := func(line string) {
-			// Once canceled, never send: a send racing with the pipe
-			// being closed would panic. The done message below is the
-			// only signal after teardown.
 			select {
 			case <-connCtx.Done():
 				return
 			default:
 			}
 			select {
-			case pipe <- connMsg{line: line}:
+			case pipe <- connMsg{id: thisID, line: line}:
 			case <-connCtx.Done():
 			}
 		}
 		err := m.connectFn(connCtx, server, m.results, emit)
 		select {
-		case pipe <- connMsg{done: true, err: err}:
+		case pipe <- connMsg{id: thisID, done: true, err: err}:
 		default:
 		}
 		close(pipe)
@@ -80,18 +99,20 @@ func (m *model) startConnect() tea.Cmd {
 
 // connPollCmd re-arms itself until the connection pipe is closed.
 func (m *model) connPollCmd() tea.Cmd {
+	pipe := m.connPipe
+	thisID := m.connID
 	return func() tea.Msg {
-		if m.connPipe == nil {
-			return connMsg{done: true}
+		if pipe == nil {
+			return connMsg{id: thisID, done: true}
 		}
 		select {
-		case msg, ok := <-m.connPipe:
+		case msg, ok := <-pipe:
 			if !ok {
-				return connMsg{done: true}
+				return connMsg{id: thisID, done: true}
 			}
 			return msg
 		case <-time.After(150 * time.Millisecond):
-			return connMsg{}
+			return connMsg{id: thisID}
 		}
 	}
 }

@@ -359,7 +359,7 @@ func connectAttempt(ctx context.Context, s vpn.Server, emit func(string), health
 			emit("Tunnel up; verifying connectivity through it…")
 			emit(fmt.Sprintf("[vpngate] connected via %s", s.HostName))
 		}
-		go verifyTunnel(emit)
+		go verifyTunnel(attemptCtx, emit)
 		go keepTunnelAlive(attemptCtx, cancel, emit, health)
 		err := <-runErrCh
 		if ctx.Err() != nil {
@@ -624,14 +624,17 @@ var geoHTTPClient = &http.Client{Timeout: 20 * time.Second}
 // egress still bypasses the tunnel. Results are emitted as log lines so
 // the user can see in the live output whether the connection actually
 // carries traffic and where it really exits.
-func verifyTunnel(emit func(string)) {
-	if emit == nil {
+func verifyTunnel(ctx context.Context, emit func(string)) {
+	if emit == nil || ctx.Err() != nil {
 		return
 	}
 
 	start := time.Now()
 	var checkErr error
 	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			return
+		}
 		if attempt > 0 {
 			time.Sleep(1 * time.Second)
 		}
@@ -640,7 +643,9 @@ func verifyTunnel(emit func(string)) {
 		}
 	}
 	if checkErr != nil {
-		emit(fmt.Sprintf("[vpngate] WARNING: tunnel check failed: no HTTPS through the tunnel (%v)", checkErr))
+		if ctx.Err() == nil {
+			emit(fmt.Sprintf("[vpngate] WARNING: tunnel check failed: no HTTPS through the tunnel (%v)", checkErr))
+		}
 		return
 	}
 	ms := time.Since(start).Milliseconds()
@@ -648,7 +653,8 @@ func verifyTunnel(emit func(string)) {
 
 	// api4.ipify.org answers only over IPv4, so the exit IP reported is
 	// the IPv4 tunnel exit regardless of host IPv6 configuration.
-	ipResp, err := geoHTTPClient.Get("https://api4.ipify.org")
+	ipReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api4.ipify.org", nil)
+	ipResp, err := geoHTTPClient.Do(ipReq)
 	if err == nil && ipResp.StatusCode == http.StatusOK {
 		ip, _ := io.ReadAll(io.LimitReader(ipResp.Body, 64))
 		_ = ipResp.Body.Close()
@@ -656,9 +662,12 @@ func verifyTunnel(emit func(string)) {
 		if exitIP != "" {
 			emit(fmt.Sprintf("[vpngate] exit IP: %s", exitIP))
 
-			geoResp, err := geoHTTPClient.Get("https://ipwho.is/" + exitIP)
+			geoReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://ipwho.is/"+exitIP, nil)
+			geoResp, err := geoHTTPClient.Do(geoReq)
 			if err != nil {
-				emit(fmt.Sprintf("[vpngate] WARNING: exit geolocation failed (%v)", err))
+				if ctx.Err() == nil {
+					emit(fmt.Sprintf("[vpngate] WARNING: exit geolocation failed (%v)", err))
+				}
 			} else if geoResp.StatusCode != http.StatusOK {
 				emit(fmt.Sprintf("[vpngate] WARNING: exit geolocation returned HTTP %d", geoResp.StatusCode))
 				_ = geoResp.Body.Close()
@@ -678,10 +687,9 @@ func verifyTunnel(emit func(string)) {
 
 	// IPv6 egress is not routed through the tunnel: if the host can still
 	// reach the internet over IPv6, browsers will bypass the VPN entirely.
-	// The client config black-holes IPv6 (route-ipv6 ::/0); this check
-	// flags the leak when that black-hole did not take effect.
 	v6Client := &http.Client{Timeout: 3 * time.Second}
-	if v6Resp, err := v6Client.Get("https://api6.ipify.org"); err == nil {
+	v6Req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api6.ipify.org", nil)
+	if v6Resp, err := v6Client.Do(v6Req); err == nil {
 		if v6Resp.StatusCode == http.StatusOK {
 			v6IP, _ := io.ReadAll(io.LimitReader(v6Resp.Body, 64))
 			if s := strings.TrimSpace(string(v6IP)); s != "" {
@@ -692,12 +700,18 @@ func verifyTunnel(emit func(string)) {
 	}
 
 	// Verify whether OpenCode free AI is usable through this relay concurrently
-	// so slow exit geolocation does not delay the AI availability check.
+	// bound to the connection context so stopping the tunnel aborts the check immediately.
 	go func() {
+		if ctx.Err() != nil {
+			return
+		}
 		emit("[vpngate] checking opencode free models...")
-		ocCtx, ocCancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ocCtx, ocCancel := context.WithTimeout(ctx, 15*time.Second)
 		defer ocCancel()
 		ocRes := opencode.ProbeEndpoint(ocCtx, geoHTTPClient, "")
+		if ocCtx.Err() != nil {
+			return
+		}
 		if ocRes.Status == opencode.StatusUsable {
 			emit(fmt.Sprintf("[vpngate] opencode: usable (%dms)", ocRes.LatencyMs))
 		} else if ocRes.Status == opencode.StatusLimited {

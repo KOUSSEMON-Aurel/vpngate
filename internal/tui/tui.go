@@ -56,6 +56,7 @@ type Options struct {
 // completion. A no-field connMsg{} also serves as a poll heartbeat for the
 // connection view.
 type connMsg struct {
+	id   uint64
 	line string
 	done bool
 	err  error
@@ -128,6 +129,8 @@ type model struct {
 	// killSwitch tracks whether the fail-safe kill switch is active.
 	killSwitch *atomic.Bool
 	connect     *connectState
+	connID      uint64
+	connWait    chan struct{}
 	connCancel  context.CancelFunc
 	connPipe    chan connMsg
 	// priv records how the process can create a tun interface (sudo,
