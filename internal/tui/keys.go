@@ -163,17 +163,17 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if len(list) == 0 {
 			return m, m.tickIfNeeded()
 		}
+		if !opencode.HasDocker() {
+			m.blockMsg = "Docker is required for OpenCode checks"
+			return m, m.tickIfNeeded()
+		}
 		s := list[m.cursorIndex()]
 		if m.connect != nil && m.connect.connected {
 			// Connected: re-check current relay through the live tunnel.
 			return m, m.triggerOpenCodeCheck(m.connect.server, false)
 		}
-		if opencode.HasDocker() {
-			// Not connected: check node under cursor in isolated Docker container.
-			return m, m.triggerOpenCodeCheck(s, true)
-		}
-		m.blockMsg = "Docker is required for background checks, or connect first (Enter)"
-		return m, m.tickIfNeeded()
+		// Not connected: check node under cursor in isolated Docker container.
+		return m, m.triggerOpenCodeCheck(s, true)
 
 	case "O":
 		// Shift+O: check all reachable/working relays via isolated Docker.
@@ -181,11 +181,11 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if len(list) == 0 {
 			return m, m.tickIfNeeded()
 		}
-		useDocker := (m.connect == nil || !m.connect.connected)
-		if useDocker && !opencode.HasDocker() {
-			m.blockMsg = "Docker is required for batch background checks (Shift+O)"
+		if !opencode.HasDocker() {
+			m.blockMsg = "Docker is required for OpenCode checks"
 			return m, m.tickIfNeeded()
 		}
+		useDocker := (m.connect == nil || !m.connect.connected)
 		workingServers := make([]vpn.Server, 0, len(list))
 		for _, s := range list {
 			if res, ok := m.results[s.HostName]; ok && res.Status == vpn.ProbeWorking {

@@ -3,7 +3,6 @@ package tui
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"time"
 
 	"github.com/charmbracelet/bubbletea"
@@ -17,7 +16,8 @@ func ocBadge(r opencode.Result) string {
 	case opencode.StatusUsable:
 		return styleWorking.Render("● OK ")
 	case opencode.StatusLimited:
-		return styleDown.Render("✕ 429")
+		// Orange/warn: quota reached on this IP, not a network error.
+		return styleWarn.Render("~ 429")
 	case opencode.StatusChecking:
 		return styleChecking.Render("…    ")
 	case opencode.StatusBlocked:
@@ -43,7 +43,7 @@ func (m *model) ocDetailString(host string) string {
 		}
 		return styleWorking.Render("● usable · free AI models available without limit" + lat)
 	case opencode.StatusLimited:
-		return styleDown.Render("✕ limit reached · HTTP 429 FreeUsageLimitError on this IP")
+		return styleWarn.Render("~ limit reached · free quota 429 on this exit IP (normal for shared relays)")
 	case opencode.StatusChecking:
 		return styleChecking.Render("… checking free model availability on this IP…")
 	case opencode.StatusBlocked:
@@ -75,14 +75,19 @@ func (m *model) triggerOpenCodeCheck(s vpn.Server, useDocker bool) tea.Cmd {
 			res = opencode.CheckServerDocker(context.Background(), cfg)
 			checker.Set(host, res)
 		} else {
-			client := &http.Client{Timeout: 15 * time.Second}
-			res = checker.CheckHost(context.Background(), client, host)
+			res = checker.CheckHostDocker(context.Background(), host)
 		}
 		return ocResultMsg{host: host, result: res}
 	}
 }
 
 // triggerOpenCodeCheckAll queues checks for all provided servers.
+//
+// For Docker mode the function deduplicates by exit IP address: multiple
+// VPNGate relays often share the same public egress IP (e.g. Softether
+// pools).  Testing each one independently wastes containers and yields
+// identical verdicts.  Instead we test one representative per unique IP
+// and propagate the result to every server that shares that IP.
 func (m *model) triggerOpenCodeCheckAll(servers []vpn.Server, useDocker bool) tea.Cmd {
 	if len(servers) == 0 {
 		return nil
@@ -97,20 +102,52 @@ func (m *model) triggerOpenCodeCheckAll(servers []vpn.Server, useDocker bool) te
 		}
 	}
 	checker := m.ocChecker
-	cmds := make([]tea.Cmd, len(servers))
-	for i, s := range servers {
-		srv := s // capture
-		cmds[i] = func() tea.Msg {
-			var res opencode.Result
-			if useDocker {
-				res = opencode.CheckServerDocker(context.Background(), srv.OpenVpnConfigData)
-				checker.Set(srv.HostName, res)
-			} else {
-				client := &http.Client{Timeout: 15 * time.Second}
-				res = checker.CheckHost(context.Background(), client, srv.HostName)
+
+	if !useDocker {
+		// Live-tunnel mode: one sequential check per host via the active tunnel.
+		cmds := make([]tea.Cmd, len(servers))
+		for i, s := range servers {
+			srv := s
+			cmds[i] = func() tea.Msg {
+				res := checker.CheckHostDocker(context.Background(), srv.HostName)
+				return ocResultMsg{host: srv.HostName, result: res}
 			}
-			return ocResultMsg{host: srv.HostName, result: res}
 		}
+		return tea.Batch(cmds...)
+	}
+
+	// Docker mode: group servers by exit IP.
+	// ipToHosts maps exit IP → all hostnames that share that IP.
+	ipToHosts := make(map[string][]string)
+	ipToServer := make(map[string]vpn.Server) // one representative per IP
+	for _, s := range servers {
+		ip := s.IPAddr
+		if ip == "" {
+			ip = s.HostName // fallback: treat each host as its own IP
+		}
+		ipToHosts[ip] = append(ipToHosts[ip], s.HostName)
+		if _, seen := ipToServer[ip]; !seen {
+			ipToServer[ip] = s
+		}
+	}
+
+	// Build one cmd per unique IP; each cmd returns msgs for ALL servers sharing that IP.
+	cmds := make([]tea.Cmd, 0, len(ipToServer))
+	for ip, representative := range ipToServer {
+		srv := representative
+		hosts := append([]string(nil), ipToHosts[ip]...) // copy slice
+		cmds = append(cmds, func() tea.Msg {
+			res := opencode.CheckServerDocker(context.Background(), srv.OpenVpnConfigData)
+			// Save result for all hosts sharing this exit IP.
+			for _, h := range hosts {
+				checker.Set(h, res)
+			}
+			// Return a batch message so the TUI updates all siblings atomically.
+			if len(hosts) == 1 {
+				return ocResultMsg{host: hosts[0], result: res}
+			}
+			return ocBatchResultMsg{hosts: hosts, result: res}
+		})
 	}
 	return tea.Batch(cmds...)
 }

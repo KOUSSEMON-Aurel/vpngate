@@ -706,17 +706,18 @@ func verifyTunnel(ctx context.Context, emit func(string)) {
 			return
 		}
 		emit("[vpngate] checking opencode free models...")
-		ocCtx, ocCancel := context.WithTimeout(ctx, 15*time.Second)
+		ocCtx, ocCancel := context.WithTimeout(ctx, 30*time.Second)
 		defer ocCancel()
-		ocRes := opencode.ProbeEndpoint(ocCtx, geoHTTPClient, "")
+		ocRes := opencode.ProbeConnectedDocker(ocCtx)
 		if ocCtx.Err() != nil {
 			return
 		}
-		if ocRes.Status == opencode.StatusUsable {
+		switch ocRes.Status {
+		case opencode.StatusUsable:
 			emit(fmt.Sprintf("[vpngate] opencode: usable (%dms)", ocRes.LatencyMs))
-		} else if ocRes.Status == opencode.StatusLimited {
+		case opencode.StatusLimited:
 			emit("[vpngate] opencode: limit reached (429)")
-		} else {
+		default:
 			emit(fmt.Sprintf("[vpngate] opencode: %s (%s)", ocRes.Status, ocRes.Detail))
 		}
 	}()

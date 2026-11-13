@@ -230,6 +230,26 @@ func (m *model) applyConnLine(line string) {
 			if m.ocChecker != nil {
 				m.ocChecker.Set(host, res)
 			}
+		} else if strings.HasPrefix(rest, "blocked") {
+			res := opencode.Result{
+				Status:    opencode.StatusBlocked,
+				Detail:    rest,
+				CheckedAt: time.Now(),
+			}
+			m.ocResults[host] = res
+			if m.ocChecker != nil {
+				m.ocChecker.Set(host, res)
+			}
+		} else if strings.HasPrefix(rest, "error") || strings.HasPrefix(rest, "unavailable") {
+			res := opencode.Result{
+				Status:    opencode.StatusError,
+				Detail:    rest,
+				CheckedAt: time.Now(),
+			}
+			m.ocResults[host] = res
+			if m.ocChecker != nil {
+				m.ocChecker.Set(host, res)
+			}
 		}
 	case strings.Contains(line, "tunnel dropped"):
 		cs.connected = false

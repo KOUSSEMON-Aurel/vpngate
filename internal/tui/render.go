@@ -461,10 +461,11 @@ func (m *model) row(s vpn.Server, i int, w int) string {
 	ocRes := m.ocResults[s.HostName]
 	if w < 72 {
 		ocMark := ""
-		if ocRes.Status == opencode.StatusUsable {
+		switch ocRes.Status {
+		case opencode.StatusUsable:
 			ocMark = " " + styleWorking.Render("●")
-		} else if ocRes.Status == opencode.StatusLimited {
-			ocMark = " " + styleDown.Render("✕")
+		case opencode.StatusLimited:
+			ocMark = " " + styleWarn.Render("~")
 		}
 		line = fmt.Sprintf(" %s %s %-*s %s %s%-7s %-7s %-9s %-8s",
 			marker, icon, hostW, host+ocMark,
@@ -600,7 +601,7 @@ func (m *model) footer(w int) string {
 			if oc, ok := m.ocResults[s.HostName]; ok && oc.Status == opencode.StatusUsable {
 				b.WriteString(styleWorking.Render("  ● oc: ok"))
 			} else if ok && oc.Status == opencode.StatusLimited {
-				b.WriteString(styleDown.Render("  ✕ oc: 429"))
+				b.WriteString(styleWarn.Render("  ~ oc: 429"))
 			}
 		}
 		// Probe rounds are frozen while the tunnel is up (they would run

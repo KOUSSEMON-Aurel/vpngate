@@ -260,6 +260,22 @@ Comportement configurable :
 | `--watch` | `true` | revérification continue en arrière-plan |
 | `--watch-interval` | `30s` | fréquence de revérification |
 
+### Sonde OpenCode (modèles gratuits)
+
+Le TUI indique, pour chaque relais, si les modèles gratuits OpenCode sont utilisables : `o` teste le relais sélectionné, `O` teste tous les relais déjà vérifiés. OpenCode Zen réserve l'essai gratuit au client officiel (prompt de titre exact, identifiants de session et empreinte TLS/Bun) : une requête `curl` ou Go reçoit toujours `429`. La sonde exécute donc le client Bun dans Docker.
+
+Construire l'image une fois (environ 400 Mo) :
+
+```shell
+just docker-opencode-probe
+# ou
+docker build -t vpngate-oc-probe docker/opencode-probe
+```
+
+L'image épingle Bun 1.4.4, la version utilisée par OpenCode 1.19.5. Si OpenCode est mis à jour, reconstruire l'image avec la version correspondante.
+
+Badges : `● OK` (quota disponible), `~ 429` (IP déjà limitée), `! CF` (Cloudflare), `? err` (tunnel ou image absent).
+
 ## Garde-fou du tunnel connecté
 
 Une fois connecté, vpngate surveille le tunnel vivant et le **répare ou le laisse tranquille** intelligemment. Les relais vpngate.net sont communautaires et leur sortie (egress) est souvent partielle ou instable — un seul endpoint de santé provoquait des faux négatifs (tunnel tué à tort → chaîne de reconnexion → « all 8 attempted relays failed »).

@@ -6,6 +6,10 @@ export CGO_ENABLED := "0"
 build:
     go build -o {{bin}}
 
+# Builds the Docker image used by the OpenCode free-model probe
+docker-opencode-probe:
+    docker build -t vpngate-oc-probe docker/opencode-probe
+
 # Run unit tests
 test:
     go test -v ./...

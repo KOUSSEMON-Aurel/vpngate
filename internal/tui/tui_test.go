@@ -1101,8 +1101,8 @@ func TestOpenCodeBadgeAndDetail(t *testing.T) {
 	}
 
 	assertBadgeLimited := ocBadge(limitedRes)
-	if !strings.Contains(assertBadgeLimited, "✕ 429") {
-		t.Errorf("expected limited badge to contain ✕ 429, got %q", assertBadgeLimited)
+	if !strings.Contains(assertBadgeLimited, "~ 429") {
+		t.Errorf("expected limited badge to contain ~ 429, got %q", assertBadgeLimited)
 	}
 
 	assertBadgeUnknown := ocBadge(unknownRes)
@@ -1204,5 +1204,3 @@ func TestOpenCodeKeys(t *testing.T) {
 		t.Error("expected non-nil cmd from 'O' key")
 	}
 }
-
-

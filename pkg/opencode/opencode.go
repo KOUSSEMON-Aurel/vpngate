@@ -54,16 +54,22 @@ var (
 	// DefaultEndpoint is the OpenAI-compatible chat completion endpoint used by OpenCode Zen.
 	DefaultEndpoint = "https://opencode.ai/inference/openai/v1/chat/completions"
 	// DefaultUserAgent is the official client User-Agent required by OpenCode Zen.
-	DefaultUserAgent = "opencode/1.19.4"
+	DefaultUserAgent = "opencode/1.19.5 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4"
 	// DefaultModel is a lightweight free tier model.
 	DefaultModel = "big-pickle"
+	// DefaultProbeImage is the Docker image used to reproduce the official Bun client.
+	DefaultProbeImage = "vpngate-oc-probe"
 	// DefaultTTL is how long a verdict remains valid before requiring recheck (30 minutes).
 	DefaultTTL = 30 * time.Minute
 	// MinCheckInterval enforces a minimum cooldown between any two calls to opencode.ai to prevent blacklisting.
 	MinCheckInterval = 5 * time.Second
 )
 
-// ProbeEndpoint queries OpenCode Zen through client and evaluates if free AI can be used.
+// ProbeEndpoint performs a lightweight HTTP probe of OpenCode Zen.
+//
+// It is kept for unit tests and as a fallback. OpenCode Zen rejects non-Bun
+// clients with HTTP 429, so real checks must use CheckServerDocker or
+// ProbeConnectedDocker.
 func ProbeEndpoint(ctx context.Context, client *http.Client, endpoint string) Result {
 	if endpoint == "" {
 		endpoint = DefaultEndpoint
@@ -170,81 +176,176 @@ func CheckServerDocker(ctx context.Context, configBase64 string) Result {
 	}
 	_ = tmpFile.Close()
 
+	start := time.Now()
+	timeoutCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+
+	if ready, detail := dockerProbeReady(timeoutCtx); !ready {
+		return Result{Status: StatusError, Detail: detail, CheckedAt: time.Now()}
+	}
+
 	script := `
 openvpn --config /etc/openvpn/client.ovpn --verb 3 --data-ciphers AES-128-CBC > /tmp/vpn.log 2>&1 &
-for i in $(seq 1 10); do
-    if grep -q "Initialization Sequence Completed" /tmp/vpn.log 2>/dev/null; then break; fi
+VPN_PID=$!
+TUNNEL_UP=0
+for i in $(seq 1 15); do
+    if grep -q "Initialization Sequence Completed" /tmp/vpn.log 2>/dev/null; then
+        TUNNEL_UP=1; break
+    fi
+    if ! kill -0 $VPN_PID 2>/dev/null; then break; fi
     sleep 1
 done
-if ! grep -q "Initialization Sequence Completed" /tmp/vpn.log 2>/dev/null; then
-    echo "FAIL_TUNNEL"
+if [ "$TUNNEL_UP" != "1" ]; then
+    echo "FAIL_TUNNEL:$(tail -3 /tmp/vpn.log 2>/dev/null | tr '\n' '|')"
     exit 1
 fi
-EXIT_IP=$(curl -s --max-time 5 https://api4.ipify.org)
-echo "EXIT_IP:$EXIT_IP"
-RESP=$(curl -s --max-time 8 -w "\nSTATUS:%{http_code}" -X POST "https://opencode.ai/inference/openai/v1/chat/completions" \
-  -H "Content-Type: application/json" \
-  -H "User-Agent: opencode/1.19.4" \
-  -d '{"model":"big-pickle","messages":[{"role":"user","content":"ping"}],"max_tokens":1}')
-echo "$RESP"
+printf "EXIT_IP:%s\n" "$(curl -s --max-time 6 https://api4.ipify.org 2>/dev/null)"
+bun /probe.ts
 `
-
-	start := time.Now()
-	timeoutCtx, cancel := context.WithTimeout(ctx, 22*time.Second)
-	defer cancel()
 
 	cmd := osexec.CommandContext(timeoutCtx, "docker", "run", "--rm",
 		"--cap-add=NET_ADMIN",
 		"--device", "/dev/net/tun",
 		"--dns", "8.8.8.8",
 		"-v", tmpFile.Name()+":/etc/openvpn/client.ovpn:ro",
-		"vpngate-tester",
+		DefaultProbeImage,
 		"sh", "-c", script,
 	)
 
 	out, err := cmd.CombinedOutput()
 	latency := int(time.Since(start).Milliseconds())
+	return parseDockerProbeOutput(string(out), latency, timeoutCtx.Err(), err)
+}
 
-	outStr := string(out)
-	if err != nil && !strings.Contains(outStr, "STATUS:") {
-		if timeoutCtx.Err() != nil {
-			return Result{Status: StatusError, Detail: "timeout (22s)", LatencyMs: latency, CheckedAt: time.Now()}
-		}
-		return Result{Status: StatusError, Detail: "tunnel failed", LatencyMs: latency, CheckedAt: time.Now()}
+// ProbeConnectedDocker probes OpenCode through the host's active tunnel by
+// running the same Bun client inside a Docker container sharing the host
+// network namespace.
+func ProbeConnectedDocker(ctx context.Context) Result {
+	start := time.Now()
+	timeoutCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	if ready, detail := dockerProbeReady(timeoutCtx); !ready {
+		return Result{Status: StatusError, Detail: detail, CheckedAt: time.Now()}
 	}
 
+	cmd := osexec.CommandContext(timeoutCtx, "docker", "run", "--rm",
+		"--network", "host",
+		DefaultProbeImage,
+	)
+	out, err := cmd.CombinedOutput()
+	latency := int(time.Since(start).Milliseconds())
+	return parseDockerProbeOutput(string(out), latency, timeoutCtx.Err(), err)
+}
+
+func dockerProbeReady(ctx context.Context) (bool, string) {
+	if !HasDocker() {
+		return false, "docker unavailable"
+	}
+	cmd := osexec.CommandContext(ctx, "docker", "image", "inspect", DefaultProbeImage)
+	if err := cmd.Run(); err != nil {
+		return false, "probe image missing: run `just docker-opencode-probe`"
+	}
+	return true, ""
+}
+
+func parseDockerProbeOutput(outStr string, latency int, ctxErr error, runErr error) Result {
 	exitIP := ""
 	statusCode := ""
 	body := ""
+	model := ""
+	probeErr := ""
+	failReason := ""
+
 	for _, line := range strings.Split(outStr, "\n") {
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "EXIT_IP:") {
-			exitIP = strings.TrimPrefix(line, "EXIT_IP:")
-		} else if strings.HasPrefix(line, "STATUS:") {
-			statusCode = strings.TrimPrefix(line, "STATUS:")
-		} else if line != "" && !strings.Contains(line, "DEPRECATED OPTION") {
-			body = line
+		switch {
+		case strings.HasPrefix(line, "EXIT_IP:"):
+			exitIP = strings.TrimSpace(strings.TrimPrefix(line, "EXIT_IP:"))
+		case strings.HasPrefix(line, "STATUS:"):
+			statusCode = strings.TrimSpace(strings.TrimPrefix(line, "STATUS:"))
+		case strings.HasPrefix(line, "BODY:"):
+			body = strings.TrimPrefix(line, "BODY:")
+		case strings.HasPrefix(line, "MODEL:"):
+			model = strings.TrimSpace(strings.TrimPrefix(line, "MODEL:"))
+		case strings.HasPrefix(line, "ERR:"):
+			probeErr = strings.TrimSpace(strings.TrimPrefix(line, "ERR:"))
+		case strings.HasPrefix(line, "FAIL_TUNNEL:"):
+			failReason = strings.TrimSpace(strings.TrimPrefix(line, "FAIL_TUNNEL:"))
 		}
 	}
 
-	if statusCode == "200" {
+	where := ""
+	if exitIP != "" {
+		where = " (" + exitIP + ")"
+	}
+
+	if failReason != "" && statusCode == "" {
+		return Result{
+			Status:    StatusError,
+			Detail:    "tunnel: " + strings.ReplaceAll(failReason, "|", " / "),
+			LatencyMs: latency,
+			CheckedAt: time.Now(),
+		}
+	}
+
+	if statusCode == "" {
+		detail := "probe: no status"
+		switch {
+		case ctxErr != nil:
+			detail = "timeout"
+		case probeErr != "":
+			detail = "probe: " + probeErr
+		case runErr != nil:
+			detail = "docker: " + runErr.Error()
+		}
+		return Result{
+			Status:    StatusError,
+			Detail:    detail,
+			LatencyMs: latency,
+			CheckedAt: time.Now(),
+		}
+	}
+
+	switch statusCode {
+	case "200":
+		detail := "free AI usable" + where
+		if model != "" {
+			detail += " · " + model
+		}
 		return Result{
 			Status:    StatusUsable,
-			Detail:    fmt.Sprintf("free AI usable (%s)", exitIP),
+			Detail:    detail,
 			LatencyMs: latency,
 			CheckedAt: time.Now(),
 		}
-	} else if statusCode == "429" || strings.Contains(body, "FreeUsageLimitError") {
+	case "429":
 		return Result{
 			Status:    StatusLimited,
-			Detail:    fmt.Sprintf("limit reached 429 (%s)", exitIP),
+			Detail:    "limit reached 429" + where,
 			LatencyMs: latency,
 			CheckedAt: time.Now(),
 		}
-	} else if statusCode == "403" {
+	case "403":
 		return Result{
 			Status:    StatusBlocked,
-			Detail:    fmt.Sprintf("Cloudflare 403 (%s)", exitIP),
+			Detail:    "Cloudflare 403" + where,
+			LatencyMs: latency,
+			CheckedAt: time.Now(),
+		}
+	case "000":
+		return Result{
+			Status:    StatusError,
+			Detail:    "no route via tunnel" + where,
+			LatencyMs: latency,
+			CheckedAt: time.Now(),
+		}
+	}
+
+	if strings.Contains(body, "FreeUsageLimitError") || strings.Contains(body, "free_tier_limit") {
+		return Result{
+			Status:    StatusLimited,
+			Detail:    "limit reached 429" + where,
 			LatencyMs: latency,
 			CheckedAt: time.Now(),
 		}
@@ -252,7 +353,7 @@ echo "$RESP"
 
 	return Result{
 		Status:    StatusError,
-		Detail:    fmt.Sprintf("HTTP %s", statusCode),
+		Detail:    fmt.Sprintf("HTTP %s%s", statusCode, where),
 		LatencyMs: latency,
 		CheckedAt: time.Now(),
 	}
@@ -365,13 +466,26 @@ func (c *Checker) CheckHost(ctx context.Context, client *http.Client, host strin
 	if host == "" {
 		return Result{Status: StatusUnknown}
 	}
+	return c.check(ctx, host, func(endpoint string) Result {
+		return ProbeEndpoint(ctx, client, endpoint)
+	})
+}
 
-	// 1. Check fresh cache
+// CheckHostDocker probes OpenCode through the active host tunnel using the Bun Docker probe.
+func (c *Checker) CheckHostDocker(ctx context.Context, host string) Result {
+	if host == "" {
+		return Result{Status: StatusUnknown}
+	}
+	return c.check(ctx, host, func(string) Result {
+		return ProbeConnectedDocker(ctx)
+	})
+}
+
+func (c *Checker) check(ctx context.Context, host string, probe func(endpoint string) Result) Result {
 	if res, fresh := c.Get(host); fresh {
 		return res
 	}
 
-	// 2. Enforce minimum interval between network queries to opencode.ai
 	c.mu.Lock()
 	if !c.lastCheckReq.IsZero() {
 		elapsed := time.Since(c.lastCheckReq)
@@ -390,7 +504,7 @@ func (c *Checker) CheckHost(ctx context.Context, client *http.Client, host strin
 	endpoint := c.endpoint
 	c.mu.Unlock()
 
-	res := ProbeEndpoint(ctx, client, endpoint)
+	res := probe(endpoint)
 	c.Set(host, res)
 	return res
 }

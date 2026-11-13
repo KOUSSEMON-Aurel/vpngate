@@ -150,3 +150,67 @@ func TestCheckerLoadDiscardsNegativeResultsAndCleansLegacy(t *testing.T) {
 	assert.Contains(t, all, "good.vpn")
 	assert.NotContains(t, all, "bad.vpn")
 }
+
+func TestParseDockerProbeOutput(t *testing.T) {
+	tests := []struct {
+		name     string
+		out      string
+		ctxErr   error
+		runErr   error
+		status   Status
+		contains string
+	}{
+		{
+			name:     "usable",
+			out:      "EXIT_IP:203.0.113.7\nSTATUS:200\nMODEL:big-pickle\nBODY:data: {}",
+			status:   StatusUsable,
+			contains: "203.0.113.7",
+		},
+		{
+			name:     "limited",
+			out:      "EXIT_IP:203.0.113.8\nSTATUS:429\nBODY:FreeUsageLimitError",
+			status:   StatusLimited,
+			contains: "429",
+		},
+		{
+			name:     "blocked",
+			out:      "EXIT_IP:203.0.113.9\nSTATUS:403\nBODY:Just a moment",
+			status:   StatusBlocked,
+			contains: "403",
+		},
+		{
+			name:     "tunnel failure",
+			out:      "FAIL_TUNNEL:AUTH_FAILED|SIGTERM",
+			status:   StatusError,
+			contains: "AUTH_FAILED",
+		},
+		{
+			name:     "probe error",
+			out:      "EXIT_IP:203.0.113.10\nERR:TimeoutError request timed out",
+			status:   StatusError,
+			contains: "TimeoutError",
+		},
+		{
+			name:     "no route",
+			out:      "EXIT_IP:203.0.113.11\nSTATUS:000",
+			status:   StatusError,
+			contains: "no route",
+		},
+		{
+			name:     "timeout",
+			out:      "",
+			ctxErr:   context.Canceled,
+			status:   StatusError,
+			contains: "timeout",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res := parseDockerProbeOutput(tt.out, 12, tt.ctxErr, tt.runErr)
+			assert.Equal(t, tt.status, res.Status)
+			assert.Contains(t, res.Detail, tt.contains)
+			assert.Equal(t, 12, res.LatencyMs)
+		})
+	}
+}

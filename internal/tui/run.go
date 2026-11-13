@@ -199,6 +199,13 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.ocResults[msg.host] = msg.result
 		return m, m.tickIfNeeded()
 
+	case ocBatchResultMsg:
+		// Propagate one Docker result to all servers sharing the same exit IP.
+		for _, h := range msg.hosts {
+			m.ocResults[h] = msg.result
+		}
+		return m, m.tickIfNeeded()
+
 	case connMsg:
 		if m.connect == nil || (msg.id != 0 && msg.id != m.connID) {
 			return m, m.tickIfNeeded()

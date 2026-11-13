@@ -33,7 +33,7 @@ def save_cache(cache):
     with open(CACHE_PATH, "w") as f:
         json.dump(cache, f, indent=2)
 
-def test_node_in_docker(server, timeout=25):
+def test_node_in_docker(server, timeout=50):
     host = server.get("HostName", "")
     ip = server.get("IPAddr", "")
     country = server.get("CountryShort", "")
@@ -58,11 +58,11 @@ def test_node_in_docker(server, timeout=25):
             "--device", "/dev/net/tun",
             "--dns", "8.8.8.8",
             "-v", f"{cfg_file}:/etc/openvpn/client.ovpn:ro",
-            "vpngate-tester",
+            "vpngate-oc-probe",
             "sh", "-c",
             """
             openvpn --config /etc/openvpn/client.ovpn --verb 3 --data-ciphers AES-128-CBC > /tmp/vpn.log 2>&1 &
-            for i in $(seq 1 10); do
+            for i in $(seq 1 15); do
                 if grep -q "Initialization Sequence Completed" /tmp/vpn.log 2>/dev/null; then
                     break
                 fi
@@ -73,14 +73,9 @@ def test_node_in_docker(server, timeout=25):
                 exit 1
             fi
 
-            EXIT_IP=$(curl -s --max-time 5 https://api4.ipify.org)
+            EXIT_IP=$(curl -s --max-time 6 https://api4.ipify.org)
             echo "EXIT_IP:$EXIT_IP"
-
-            RESP=$(curl -s --max-time 10 -w "\\nSTATUS:%{http_code}" -X POST "https://opencode.ai/inference/openai/v1/chat/completions" \
-              -H "Content-Type: application/json" \
-              -H "User-Agent: opencode/1.19.4" \
-              -d '{"model":"big-pickle","messages":[{"role":"user","content":"ping"}],"max_tokens":1}')
-            echo "$RESP"
+            bun /probe.ts
             """
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
@@ -93,13 +88,19 @@ def test_node_in_docker(server, timeout=25):
         exit_ip = ""
         status_code = ""
         body = ""
+        probe_err = ""
         for line in lines:
             if line.startswith("EXIT_IP:"):
                 exit_ip = line.split(":", 1)[1].strip()
             elif line.startswith("STATUS:"):
                 status_code = line.split(":", 1)[1].strip()
-            else:
-                body = line
+            elif line.startswith("BODY:"):
+                body = line.split(":", 1)[1].strip()
+            elif line.startswith("ERR:"):
+                probe_err = line.split(":", 1)[1].strip()
+
+        if status_code == "" and probe_err:
+            return {"status": "error", "detail": f"probe: {probe_err}", "exit_ip": exit_ip}
 
         if status_code == "200":
             return {"status": "usable", "detail": f"free AI usable (exit: {exit_ip})", "exit_ip": exit_ip}

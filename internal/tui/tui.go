@@ -87,52 +87,59 @@ type ocResultMsg struct {
 	result opencode.Result
 }
 
+// ocBatchResultMsg carries a single Docker probe result for multiple hosts
+// that share the same exit IP address. The TUI updates all of them at once.
+type ocBatchResultMsg struct {
+	hosts  []string
+	result opencode.Result
+}
+
 type tickMsg struct{}
 
 // model is the bubbletea state machine backing the TUI.
 type model struct {
-	servers     []vpn.Server
-	monitor     *vpn.Monitor
-	results     map[string]vpn.ProbeResult
-	ocChecker   *opencode.Checker
-	ocResults   map[string]opencode.Result
-	round       uint64
-	cursorHost  string
-	offset      int
-	workingOnly bool
-	filter      string
-	searching   bool
-	mode        Mode
-	watch       bool
-	width       int
-	height      int
-	selected    *vpn.Server
-	quitting    bool
-	spin        int
-	globeRot    int
-	globeCache  *globeView
-	globeDirty  bool
-	tickAlive   bool
-	geo         geoInfo
+	servers      []vpn.Server
+	monitor      *vpn.Monitor
+	results      map[string]vpn.ProbeResult
+	ocChecker    *opencode.Checker
+	ocResults    map[string]opencode.Result
+	round        uint64
+	cursorHost   string
+	offset       int
+	workingOnly  bool
+	filter       string
+	searching    bool
+	mode         Mode
+	watch        bool
+	width        int
+	height       int
+	selected     *vpn.Server
+	quitting     bool
+	spin         int
+	globeRot     int
+	globeCache   *globeView
+	globeDirty   bool
+	tickAlive    bool
+	geo          geoInfo
 	order        []string
 	orderRound   uint64
 	orderWorking int
 	userMoved    bool
 	lastResize   time.Time
-	pendingW    int
-	pendingH    int
-	ctx         context.Context
-	connectFn   func(ctx context.Context, server vpn.Server, results map[string]vpn.ProbeResult, emit func(string)) error
+	pendingW     int
+	pendingH     int
+	ctx          context.Context
+	connectFn    func(ctx context.Context, server vpn.Server, results map[string]vpn.ProbeResult, emit func(string)) error
 	// healthPause is the shared pause switch of the live-tunnel watchdog,
 	// toggled with the p key while a connection is up. Nil hides the toggle.
 	healthPause *atomic.Bool
 	// killSwitch tracks whether the fail-safe kill switch is active.
 	killSwitch *atomic.Bool
-	connect     *connectState
-	connID      uint64
-	connWait    chan struct{}
-	connCancel  context.CancelFunc
-	connPipe    chan connMsg
+	connect    *connectState
+	connID     uint64
+	connWait   chan struct{}
+	connCancel context.CancelFunc
+	connPipe   chan connMsg
 	// priv records how the process can create a tun interface (sudo,
 	// CAP_NET_ADMIN on a binary, or not at all). Detected once at startup
 	// and shown as a badge in the title bar.
@@ -156,9 +163,9 @@ type model struct {
 
 // List ordering modes, cycled with the s key.
 const (
-	sortModeDefault = iota
-	sortModeBest    // latency/score ascending: best relays first
-	sortModeWorst   // latency/score descending: worst relays first
+	sortModeDefault  = iota
+	sortModeBest     // latency/score ascending: best relays first
+	sortModeWorst    // latency/score descending: worst relays first
 	sortModeOpenCode // opencode free models usable first
 )
 
@@ -195,8 +202,8 @@ var (
 	styleMarkerVpn    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39"))  // exit pin: blue
 	styleMarkerRim    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("88"))  // home pin behind the globe: dim red
 	styleMarkerVpnRim = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("24"))  // exit pin behind the globe: dim blue
-	stylePrivOK       = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("42"))   // sudo / CAP_NET_ADMIN badge: green
-	stylePrivWarn     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196"))  // no-sudo badge: red
+	stylePrivOK       = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("42"))  // sudo / CAP_NET_ADMIN badge: green
+	stylePrivWarn     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196")) // no-sudo badge: red
 )
 
 // Column widths for the fixed-width fields; the hostname takes the rest.
