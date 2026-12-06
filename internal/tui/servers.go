@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/davegallant/vpngate/pkg/opencode"
 	"github.com/davegallant/vpngate/pkg/vpn"
 )
 
@@ -65,6 +66,12 @@ func (m *model) displayServers() []vpn.Server {
 		f := strings.ToLower(m.filter)
 		out := make([]vpn.Server, 0, len(servers))
 		for _, s := range servers {
+			if f == "oc" || f == "opencode" {
+				if r, ok := m.ocResults[s.HostName]; ok && r.Status == opencode.StatusUsable {
+					out = append(out, s)
+					continue
+				}
+			}
 			needle := strings.ToLower(s.HostName + " " + s.IPAddr + " " + s.CountryLong + " " + s.CountryShort + " " + s.Source)
 			if strings.Contains(needle, f) {
 				out = append(out, s)
@@ -80,7 +87,7 @@ func (m *model) displayServers() []vpn.Server {
 // keeps working relays first (by real latency, then hostname). The best and
 // worst modes rank every server by the latency/score match instead, so a
 // fast relay with a high score surfaces at the top regardless of where it
-// sits in the CSV.
+// sits in the CSV. OpenCode mode bubbles free-usable relays to the top.
 func (m *model) better(a, b vpn.Server) bool {
 	ra, rb := m.results[a.HostName], m.results[b.HostName]
 	switch m.sortMode {
@@ -93,10 +100,41 @@ func (m *model) better(a, b vpn.Server) bool {
 			return ma > mb
 		}
 		return a.HostName < b.HostName
+	case sortModeOpenCode:
+		oca := m.ocResults[a.HostName].Status == opencode.StatusUsable
+		ocb := m.ocResults[b.HostName].Status == opencode.StatusUsable
+		if oca != ocb {
+			return oca
+		}
+		ka, kb := statusInfoFor(ra.Status).rank, statusInfoFor(rb.Status).rank
+		if ka != kb {
+			return ka < kb
+		}
+		la, lb := vpn.LatencyRank(ra.LatencyMs), vpn.LatencyRank(rb.LatencyMs)
+		if la != lb {
+			return la < lb
+		}
+		return a.HostName < b.HostName
 	default:
 		ka, kb := statusInfoFor(ra.Status).rank, statusInfoFor(rb.Status).rank
 		if ka != kb {
 			return ka < kb
+		}
+		// Secondary OC rank in default mode: limited/blocked go last (rank 2),
+		// usable go just above unknown (rank 0), unknown = 1.
+		ocRankDefault := func(host string) int {
+			switch m.ocResults[host].Status {
+			case opencode.StatusUsable:
+				return 0
+			case opencode.StatusUnknown, opencode.StatusChecking:
+				return 1
+			default: // limited, blocked, error → bottom
+				return 2
+			}
+		}
+		ora, orb := ocRankDefault(a.HostName), ocRankDefault(b.HostName)
+		if ora != orb {
+			return ora < orb
 		}
 		if ka == 0 {
 			la, lb := vpn.LatencyRank(ra.LatencyMs), vpn.LatencyRank(rb.LatencyMs)
@@ -134,7 +172,7 @@ func (m *model) statusCounts() (done, working, checking, down int) {
 			working++
 		case vpn.ProbeChecking, "":
 			checking++
-		case vpn.ProbeUnreachable, vpn.ProbeTimeout, vpn.ProbeError:
+		case vpn.ProbeUnreachable, vpn.ProbeTimeout, vpn.ProbeError, vpn.ProbeNoEgress:
 			done++
 			down++
 		case vpn.ProbeAuthFailed:

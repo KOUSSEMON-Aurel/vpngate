@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	osexec "os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"github.com/davegallant/vpngate/internal/tui"
 	"github.com/davegallant/vpngate/pkg/daemon"
 	"github.com/davegallant/vpngate/pkg/killswitch"
+	"github.com/davegallant/vpngate/pkg/opencode"
 	"github.com/davegallant/vpngate/pkg/vpn"
 	"github.com/spf13/cobra"
 )
@@ -207,14 +209,26 @@ var connectCmd = &cobra.Command{
 			log.Info().Msgf("killswitch: activated (%s) — blocking traffic outside tunnel", ks.Name())
 		}
 
+		noEgress := newNoEgressStore()
 		for {
 			if flagRandom {
-				// Select a random server
-				serverSelected = (*vpnServers)[rand.Intn(len(*vpnServers))]
+				// Select a random server, preferring relays that have not
+				// recently accepted a tunnel without forwarding traffic.
+				serverSelected = pickRandomServer(*vpnServers, noEgress)
 			}
 
 			log.Info().Msgf("Connecting to %s (%s) in %s", serverSelected.HostName, serverSelected.IPAddr, serverSelected.CountryLong)
-			err = connectWithRetry(cmd.Context(), orderedCandidates(*vpnServers, serverSelected, probeResults), nil, tunnelHealthFromFlag(), ks)
+			cliEmit := func(msg string) {
+				log.Info().Msg(msg)
+			}
+			logEmit, closeLog := withConnectLog(cliEmit)
+			candidates := orderedCandidates(*vpnServers, serverSelected, probeResults)
+			if n := noEgress.Len(); n > 0 {
+				log.Info().Msgf("deprioritizing %d relay(s) recently seen without a data path (TTL %s)", n, noEgress.TTL())
+			}
+			candidates = noEgress.Order(candidates)
+			err = connectWithRetry(cmd.Context(), candidates, withNoEgressMarking(noEgress, logEmit), tunnelHealthFromFlag(), ks)
+			closeLog()
 
 			if !flagReconnect {
 				if err != nil {
@@ -231,8 +245,96 @@ var connectCmd = &cobra.Command{
 // favor of the next candidate. Overridable in tests.
 var connectStartupDeadline = 40 * time.Second
 
+// daemonReadyGrace is added to connectStartupDeadline when the parent waits
+// for the detached daemon to publish its first connection. It leaves room
+// for the data-path check and one retry against another relay.
+const daemonReadyGrace = 45 * time.Second
+
 // maxConnectAttempts caps how many relays are tried per connect.
 const maxConnectAttempts = 8
+
+// connectLogPath is the persistent log for connection attempts, relay
+// switches, and tunnel health failures. It lives beside the daemon log so
+// both root-run daemon and TUI sessions use the same machine-wide location.
+func connectLogPath() string {
+	return filepath.Join(daemon.Dir(), "connect.log")
+}
+
+// withConnectLog tees connection output to connect.log while preserving the
+// TUI/CLI emitter. Logging failures are non-fatal.
+func withConnectLog(emit func(string)) (func(string), func()) {
+	if emit == nil {
+		emit = func(string) {}
+	}
+	path := connectLogPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return emit, func() {}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return emit, func() {}
+	}
+	var mu sync.Mutex
+	wrapped := func(line string) {
+		mu.Lock()
+		_, _ = fmt.Fprintf(f, "%s %s\n", time.Now().Format(time.RFC3339), line)
+		mu.Unlock()
+		emit(line)
+	}
+	return wrapped, func() { _ = f.Close() }
+}
+
+// noEgressFileName persists relays that recently accepted a tunnel but
+// forwarded no traffic. It lives beside the daemon state so the foreground
+// TUI, the re-exec'd daemon, and the GUI backend all share one view.
+const noEgressFileName = "noegress.json"
+
+func noEgressStorePath() string {
+	return filepath.Join(daemon.Dir(), noEgressFileName)
+}
+
+func newNoEgressStore() *vpn.NoEgressStore {
+	return vpn.NewNoEgressStore(noEgressStorePath(), vpn.DefaultNoEgressTTL)
+}
+
+// markNoEgressFromLine records the structured marker emitted by
+// connectWithRetry. Both the CLI and the TUI feed lines through it so a relay
+// that just failed the data-path check is not immediately selected again.
+func markNoEgressFromLine(store *vpn.NoEgressStore, line string) {
+	if store == nil {
+		return
+	}
+	const prefix = "[vpngate] no data path via "
+	if !strings.HasPrefix(line, prefix) {
+		return
+	}
+	store.Mark(strings.TrimSpace(strings.TrimPrefix(line, prefix)))
+}
+
+// withNoEgressMarking wraps emit so every no-data-path marker updates the
+// store while preserving the original output stream. A nil store is a no-op.
+func withNoEgressMarking(store *vpn.NoEgressStore, emit func(string)) func(string) {
+	if store == nil || emit == nil {
+		return emit
+	}
+	return func(line string) {
+		markNoEgressFromLine(store, line)
+		emit(line)
+	}
+}
+
+// pickRandomServer prefers relays that are not known to carry no traffic.
+// When every relay is marked, Filter falls back to the full list.
+func pickRandomServer(servers []vpn.Server, store *vpn.NoEgressStore) vpn.Server {
+	if len(servers) == 0 {
+		return vpn.Server{}
+	}
+	pool := servers
+	if store != nil {
+		pool = store.Filter(servers)
+	}
+	return pool[rand.Intn(len(pool))]
+}
 
 // connectWithRetry attempts to establish a tunnel against each candidate
 // relay in order and stops at the first relay that actually initializes a
@@ -284,6 +386,16 @@ func connectWithRetry(ctx context.Context, candidates []vpn.Server, emit func(st
 				emit(fmt.Sprintf("Relay %s refused the connection (AUTH_FAILED, likely full), trying next relay…", s.HostName))
 			}
 		default:
+			if result.noEgress {
+				if emit != nil {
+					emit(fmt.Sprintf("[vpngate] no data path via %s", s.HostName))
+				}
+				reasons = append(reasons, fmt.Sprintf("%s: no data path through the relay", s.HostName))
+				if emit != nil && i < attempts-1 {
+					emit(fmt.Sprintf("Relay %s has no data path, trying next relay…", s.HostName))
+				}
+				break
+			}
 			if result.initialized && emit != nil && i < attempts-1 {
 				emit("[vpngate] tunnel dropped; reconnecting…")
 			}
@@ -311,6 +423,11 @@ type connectAttemptResult struct {
 	// Completed" before failing (dropped, killed by the health check, or
 	// openvpn crashed). Used to tell the user the tunnel was up and lost.
 	initialized bool
+	// noEgress is true when the tunnel initialized but the first data-path
+	// verification found no HTTPS egress. The relay accepted the session
+	// and pushed its config but does not actually forward traffic, so the
+	// retry chain should move on instead of waiting for the watchdog.
+	noEgress bool
 }
 
 // connectAttempt runs openvpn against one relay and reports how it went:
@@ -355,8 +472,32 @@ func connectAttempt(ctx context.Context, s vpn.Server, emit func(string), health
 			emit("Tunnel up; verifying connectivity through it…")
 			emit(fmt.Sprintf("[vpngate] connected via %s", s.HostName))
 		}
-		go verifyTunnel(emit)
+		verifyCh := make(chan error, 1)
+		go func() { verifyCh <- verifyTunnel(attemptCtx, emit) }()
 		go keepTunnelAlive(attemptCtx, cancel, emit, health)
+
+		if health != nil {
+			select {
+			case verr := <-verifyCh:
+				if verr != nil && !health.paused() {
+					cancel()
+					<-runErrCh
+					return connectAttemptResult{
+						err:         fmt.Errorf("tunnel did not carry traffic: %w", verr),
+						initialized: true,
+						noEgress:    true,
+					}
+				}
+				// The tunnel passed its first end-to-end check; wait for
+				// openvpn to exit or the health watchdog to cancel it.
+			case err := <-runErrCh:
+				if ctx.Err() != nil {
+					return connectAttemptResult{}
+				}
+				return connectAttemptResult{err: err, initialized: true}
+			}
+		}
+
 		err := <-runErrCh
 		if ctx.Err() != nil {
 			// User stop: not an error.
@@ -517,7 +658,7 @@ func realTunnelHealthCheck() error {
 		return nil
 	default:
 	}
-	return errors.New("no HTTPS through the tunnel (no response from any endpoint)")
+	return errors.New("no response from any endpoint")
 }
 
 // tunnelHealth controls the live-tunnel watchdog from a single owner.
@@ -612,7 +753,7 @@ type ipwhoResult struct {
 
 // geoClient is shared by the tunnel checks (verifyTunnel and the health
 // monitor both need a client; a slow response must never block the other).
-var geoHTTPClient = &http.Client{Timeout: 12 * time.Second}
+var geoHTTPClient = &http.Client{Timeout: 20 * time.Second}
 
 // verifyTunnel performs an end-to-end check once a tunnel is up: an HTTPS
 // fetch that exercises DNS resolution and egress through the tunnel, the
@@ -620,64 +761,105 @@ var geoHTTPClient = &http.Client{Timeout: 12 * time.Second}
 // egress still bypasses the tunnel. Results are emitted as log lines so
 // the user can see in the live output whether the connection actually
 // carries traffic and where it really exits.
-func verifyTunnel(emit func(string)) {
-	if emit == nil {
-		return
+func verifyTunnel(ctx context.Context, emit func(string)) error {
+	if emit == nil || ctx.Err() != nil {
+		return nil
 	}
 
 	start := time.Now()
-	if err := tunnelHealthCheck(); err != nil {
-		emit(fmt.Sprintf("[vpngate] WARNING: tunnel check failed: no HTTPS through the tunnel (%v)", err))
-		return
+	var checkErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if attempt > 0 {
+			time.Sleep(1 * time.Second)
+		}
+		if checkErr = tunnelHealthCheck(); checkErr == nil {
+			break
+		}
+	}
+	if checkErr != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		emit(fmt.Sprintf("[vpngate] WARNING: tunnel check failed: no HTTPS through the tunnel (%v)", checkErr))
+		return checkErr
 	}
 	ms := time.Since(start).Milliseconds()
 	emit(fmt.Sprintf("[vpngate] tunnel verified: HTTPS through the tunnel in %dms", ms))
 
 	// api4.ipify.org answers only over IPv4, so the exit IP reported is
 	// the IPv4 tunnel exit regardless of host IPv6 configuration.
-	ipResp, err := geoHTTPClient.Get("https://api4.ipify.org")
-	if err != nil || ipResp.StatusCode != http.StatusOK {
-		return
-	}
-	ip, _ := io.ReadAll(io.LimitReader(ipResp.Body, 64))
-	_ = ipResp.Body.Close()
-	exitIP := strings.TrimSpace(string(ip))
-	if exitIP == "" {
-		return
-	}
-	emit(fmt.Sprintf("[vpngate] exit IP: %s", exitIP))
+	ipReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api4.ipify.org", nil)
+	ipResp, err := geoHTTPClient.Do(ipReq)
+	if err == nil && ipResp.StatusCode == http.StatusOK {
+		ip, _ := io.ReadAll(io.LimitReader(ipResp.Body, 64))
+		_ = ipResp.Body.Close()
+		exitIP := strings.TrimSpace(string(ip))
+		if exitIP != "" {
+			emit(fmt.Sprintf("[vpngate] exit IP: %s", exitIP))
 
-	geoResp, err := geoHTTPClient.Get("https://ipwho.is/" + exitIP)
-	if err != nil {
-		emit(fmt.Sprintf("[vpngate] WARNING: exit geolocation failed (%v)", err))
-	} else if geoResp.StatusCode != http.StatusOK {
-		emit(fmt.Sprintf("[vpngate] WARNING: exit geolocation returned HTTP %d", geoResp.StatusCode))
-		_ = geoResp.Body.Close()
-	} else {
-		var g ipwhoResult
-		if jsonErr := json.NewDecoder(io.LimitReader(geoResp.Body, 4096)).Decode(&g); jsonErr == nil && g.CountryCode != "" {
-			payload := fmt.Sprintf("%s · %s %s", g.IP, strings.ToUpper(g.CountryCode), g.Country)
-			if g.City != "" {
-				payload += " " + g.City
+			geoReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://ipwho.is/"+exitIP, nil)
+			geoResp, err := geoHTTPClient.Do(geoReq)
+			if err != nil {
+				if ctx.Err() == nil {
+					emit(fmt.Sprintf("[vpngate] WARNING: exit geolocation failed (%v)", err))
+				}
+			} else if geoResp.StatusCode != http.StatusOK {
+				emit(fmt.Sprintf("[vpngate] WARNING: exit geolocation returned HTTP %d", geoResp.StatusCode))
+				_ = geoResp.Body.Close()
+			} else {
+				var g ipwhoResult
+				if jsonErr := json.NewDecoder(io.LimitReader(geoResp.Body, 4096)).Decode(&g); jsonErr == nil && g.CountryCode != "" {
+					payload := fmt.Sprintf("%s · %s %s", g.IP, strings.ToUpper(g.CountryCode), g.Country)
+					if g.City != "" {
+						payload += " " + g.City
+					}
+					emit("[vpngate] exit: " + payload)
+				}
+				_ = geoResp.Body.Close()
 			}
-			emit("[vpngate] exit: " + payload)
 		}
-		_ = geoResp.Body.Close()
 	}
 
 	// IPv6 egress is not routed through the tunnel: if the host can still
 	// reach the internet over IPv6, browsers will bypass the VPN entirely.
-	// The client config black-holes IPv6 (route-ipv6 ::/0); this check
-	// flags the leak when that black-hole did not take effect.
-	v6Resp, err := geoHTTPClient.Get("https://api6.ipify.org")
-	if err != nil || v6Resp.StatusCode != http.StatusOK {
-		return
+	v6Client := &http.Client{Timeout: 3 * time.Second}
+	v6Req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api6.ipify.org", nil)
+	if v6Resp, err := v6Client.Do(v6Req); err == nil {
+		if v6Resp.StatusCode == http.StatusOK {
+			v6IP, _ := io.ReadAll(io.LimitReader(v6Resp.Body, 64))
+			if s := strings.TrimSpace(string(v6IP)); s != "" {
+				emit(fmt.Sprintf("[vpngate] WARNING: IPv6 egress active (%s) — traffic can bypass the tunnel; disable IPv6 for full protection", s))
+			}
+		}
+		_ = v6Resp.Body.Close()
 	}
-	v6IP, _ := io.ReadAll(io.LimitReader(v6Resp.Body, 64))
-	_ = v6Resp.Body.Close()
-	if strings.TrimSpace(string(v6IP)) != "" {
-		emit(fmt.Sprintf("[vpngate] WARNING: IPv6 egress active (%s) — traffic can bypass the tunnel; disable IPv6 for full protection", strings.TrimSpace(string(v6IP))))
-	}
+
+	// Verify whether OpenCode free AI is usable through this relay concurrently
+	// bound to the connection context so stopping the tunnel aborts the check immediately.
+	go func() {
+		if ctx.Err() != nil {
+			return
+		}
+		emit("[vpngate] checking opencode free models...")
+		ocCtx, ocCancel := context.WithTimeout(ctx, 30*time.Second)
+		defer ocCancel()
+		ocRes := opencode.ProbeConnectedDocker(ocCtx)
+		if ocCtx.Err() != nil {
+			return
+		}
+		switch ocRes.Status {
+		case opencode.StatusUsable:
+			emit(fmt.Sprintf("[vpngate] opencode: usable (%dms)", ocRes.LatencyMs))
+		case opencode.StatusLimited:
+			emit("[vpngate] opencode: limit reached (429)")
+		default:
+			emit(fmt.Sprintf("[vpngate] opencode: %s (%s)", ocRes.Status, ocRes.Detail))
+		}
+	}()
+	return nil
 }
 
 // orderedCandidates returns the servers in connection attempt order: the
@@ -835,6 +1017,7 @@ func runTuiConnect(ctx context.Context, servers []vpn.Server) error {
 		killSwitchActive.Store(true)
 	}
 
+	noEgress := newNoEgressStore()
 	connectFn := func(connCtx context.Context, s vpn.Server, results map[string]vpn.ProbeResult, emit func(string)) error {
 		var ks killswitch.KillSwitch
 		if killSwitchActive.Load() {
@@ -844,7 +1027,12 @@ func runTuiConnect(ctx context.Context, servers []vpn.Server) error {
 				emit(fmt.Sprintf("[killswitch] active (%s) — blocking traffic outside tunnel", ks.Name()))
 			}
 		}
-		if err := connectWithRetry(connCtx, orderedCandidates(servers, s, results), emit, health, ks); err != nil {
+		logEmit, closeLog := withConnectLog(emit)
+		defer closeLog()
+		// Pin to the user's chosen server in the TUI: never auto-switch to
+		// another node if this one fails.
+		candidates := []vpn.Server{s}
+		if err := connectWithRetry(connCtx, candidates, logEmit, health, ks); err != nil {
 			return fmt.Errorf("%w%s", err, privilegeHint(err))
 		}
 		return nil
@@ -860,6 +1048,7 @@ func runTuiConnect(ctx context.Context, servers []vpn.Server) error {
 		ConnectFn:   connectFn,
 		HealthPause: healthPause,
 		KillSwitch:  killSwitchActive,
+		NoEgress:    noEgress,
 	})
 	return err
 }
@@ -907,7 +1096,7 @@ func startDaemon(serverSelected vpn.Server) error {
 		close(daemonExited)
 	}()
 
-	return waitForDaemonReady(daemonExited, connectStartupDeadline)
+	return waitForDaemonReady(daemonExited, connectStartupDeadline+daemonReadyGrace)
 }
 
 // forwardableConnectArgs reproduces the subset of connect's own flags

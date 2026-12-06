@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand"
 	"net"
 	"os"
 	osexec "os/exec"
@@ -39,6 +38,9 @@ type supervisor struct {
 	transport string
 	logFile   *os.File
 	control   *daemon.ControlServer
+	// noEgress remembers relays that accepted a tunnel but forwarded no
+	// traffic, so auto-reconnect and --random prefer other candidates.
+	noEgress *vpn.NoEgressStore
 
 	mu           sync.Mutex
 	server       vpn.Server
@@ -56,6 +58,21 @@ type supervisor struct {
 	// request) query it.
 	stateMu sync.Mutex
 }
+
+// daemonHealthInterval and daemonHealthMaxFails control the live data-path
+// watchdog. They are variables so tests can shorten them.
+var daemonHealthInterval = 30 * time.Second
+
+const daemonHealthMaxFails = 5
+
+// dataPathRetryDelay is the pause before a second, confirming egress check
+// after a newly initialized tunnel fails the first one.
+var dataPathRetryDelay = time.Second
+
+// watchTunnelStopGrace is how long a failed watchdog waits for openvpn to
+// exit after asking the management interface to disconnect before it kills
+// the process.
+const watchTunnelStopGrace = 5 * time.Second
 
 // runSupervisor is the entry point used when connect is re-exec'd with
 // --__daemon-run: it resolves the server to connect to, opens the
@@ -75,9 +92,10 @@ func runSupervisor() error {
 		return fmt.Errorf("no vpn servers matched the provided filters")
 	}
 
+	noEgress := newNoEgressStore()
 	var initial vpn.Server
 	if flagRandom {
-		initial = filtered[rand.Intn(len(filtered))]
+		initial = pickRandomServer(filtered, noEgress)
 	} else {
 		found := false
 		for _, s := range filtered {
@@ -125,6 +143,7 @@ func runSupervisor() error {
 		killSwitch: flagKillSwitch,
 		logFile:    logFile,
 		server:     initial,
+		noEgress:   noEgress,
 	}
 	s.control = daemon.NewControlServer(controlLn, s.handleStatus, s.handleStop)
 	go s.control.Serve()
@@ -145,7 +164,7 @@ func (s *supervisor) run() error {
 	}
 
 	attempts := 0
-	const maxInitialAttempts = 3
+	const maxInitialAttempts = 5
 
 	for {
 		s.mu.Lock()
@@ -154,7 +173,7 @@ func (s *supervisor) run() error {
 			return nil
 		}
 		if s.random && len(s.vpnServers) > 0 {
-			s.server = s.vpnServers[rand.Intn(len(s.vpnServers))]
+			s.server = pickRandomServer(s.vpnServers, s.noEgress)
 		}
 		server := s.server
 		s.mu.Unlock()
@@ -315,6 +334,25 @@ func (s *supervisor) connectOnce(server vpn.Server) error {
 		return parseOpenVpnFailure(daemon.LogPath(), err)
 	}
 
+	// The OpenVPN handshake only proves the relay accepted the session.
+	// Verify that HTTPS actually leaves through the tunnel before telling
+	// the world the daemon is connected. A relay that accepts and drops
+	// traffic is marked so auto-reconnect and --random avoid it.
+	if err := s.verifyDataPath(server); err != nil {
+		s.mu.Lock()
+		s.mgmt = nil
+		s.mu.Unlock()
+
+		_ = mgmt.Disconnect()
+		_ = mgmt.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		if errors.Is(err, errTunnelStopped) {
+			return nil
+		}
+		return err
+	}
+
 	s.mu.Lock()
 	s.wasConnected = true
 	s.mu.Unlock()
@@ -339,7 +377,11 @@ func (s *supervisor) connectOnce(server vpn.Server) error {
 
 	log.Info().Msgf("Connected in background to %s (%s) in %s", server.HostName, server.IPAddr, server.CountryLong)
 
-	waitErr := cmd.Wait()
+	waitErr := s.watchTunnel(
+		cmd.Wait,
+		func() { _ = mgmt.Disconnect() },
+		func() { _ = cmd.Process.Kill() },
+	)
 
 	s.mu.Lock()
 	if s.mgmt != nil {
@@ -458,6 +500,91 @@ func (s *supervisor) waitForManagement(addr string, timeout time.Duration) (*dae
 			return nil, fmt.Errorf("timed out waiting for openvpn management interface: %w", err)
 		}
 		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// isStopping reports whether a stop was requested. It is a small helper so
+// background health loops do not need to hold s.mu themselves.
+func (s *supervisor) isStopping() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopping
+}
+
+// verifyDataPath checks that real HTTPS traffic leaves through the tunnel
+// that openvpn just initialized. The handshake alone is not enough: some
+// relays accept sessions and then silently drop every packet. A failed
+// check is retried once to tolerate routes that settle a moment late; a
+// second failure marks the relay and returns an error so the caller can
+// tear down openvpn and move on.
+func (s *supervisor) verifyDataPath(server vpn.Server) error {
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if s.isStopping() {
+			return errTunnelStopped
+		}
+		if attempt > 0 {
+			time.Sleep(dataPathRetryDelay)
+			if s.isStopping() {
+				return errTunnelStopped
+			}
+		}
+		if lastErr = tunnelHealthCheck(); lastErr == nil {
+			return nil
+		}
+	}
+	if s.isStopping() {
+		return errTunnelStopped
+	}
+	if s.noEgress != nil {
+		s.noEgress.Mark(server.HostName)
+	}
+	log.Warn().Msgf("relay %s accepted the tunnel but carried no traffic: %v", server.HostName, lastErr)
+	return fmt.Errorf("relay %s carried no traffic: %w", server.HostName, lastErr)
+}
+
+// watchTunnel blocks until openvpn exits or the live data-path check fails
+// repeatedly. On failure it asks openvpn to disconnect, then kills it if it
+// does not exit promptly, so the supervisor can reconnect instead of
+// advertising a tunnel that carries nothing. It deliberately does not mark
+// the relay as no-egress: a local network outage looks identical from here,
+// and the first data-path check of the next attempt is the reliable place
+// to distinguish a dead relay from a transient link loss.
+func (s *supervisor) watchTunnel(wait func() error, disconnect func(), forceStop func()) error {
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- wait() }()
+
+	timer := time.NewTimer(daemonHealthInterval)
+	defer timer.Stop()
+	fails := 0
+
+	for {
+		select {
+		case err := <-waitCh:
+			return err
+		case <-timer.C:
+			if s.isStopping() {
+				timer.Reset(daemonHealthInterval)
+				continue
+			}
+			if err := tunnelHealthCheck(); err != nil {
+				fails++
+				log.Warn().Msgf("daemon tunnel health check failed (%d/%d): %v", fails, daemonHealthMaxFails, err)
+				if fails >= daemonHealthMaxFails {
+					disconnect()
+					select {
+					case <-waitCh:
+					case <-time.After(watchTunnelStopGrace):
+						forceStop()
+						<-waitCh
+					}
+					return fmt.Errorf("tunnel stopped carrying traffic: %w", err)
+				}
+			} else {
+				fails = 0
+			}
+			timer.Reset(daemonHealthInterval)
+		}
 	}
 }
 

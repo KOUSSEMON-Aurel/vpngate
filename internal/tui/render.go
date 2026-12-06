@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/davegallant/vpngate/pkg/opencode"
 	"github.com/davegallant/vpngate/pkg/vpn"
 )
 
@@ -313,7 +314,7 @@ func (m *model) statusBar(w int) string {
 func (m *model) columnHeader(w int) string {
 	hostW := m.hostWidth(w)
 	var line string
-	if w < 64 {
+	if w < 72 {
 		line = fmt.Sprintf(" %-*s %-11s %s%-7s %-7s %-9s %-8s",
 			hostW, "HOSTNAME",
 			"STATUS",
@@ -323,9 +324,10 @@ func (m *model) columnHeader(w int) string {
 			"PROVIDER",
 		)
 	} else {
-		line = fmt.Sprintf(" %-*s %-11s %s%-9s %-8s %-7s %-9s %-8s",
+		line = fmt.Sprintf(" %-*s %-11s %-5s %s%-9s %-8s %-7s %-9s %-8s",
 			hostW, "HOSTNAME",
 			"STATUS",
+			"OC",
 			"", "COUNTRY",
 			"LATENCY",
 			"SCORE",
@@ -338,12 +340,12 @@ func (m *model) columnHeader(w int) string {
 
 func (m *model) hostWidth(w int) int {
 	var fixed int
-	if w < 64 {
+	if w < 72 {
 		// Compact layout: drop the score column, tighten country/latency so
 		// the list still fits next to the world map on narrow terminals.
 		fixed = 1 + 1 + 1 + 1 + 1 + colStatusW + 1 + 2 + 7 + 1 + 7 + 1 + 9 + 8
 	} else {
-		fixed = 1 + 1 + colStatusW + colCountryW + colLatencyW + colScoreW + 1 + 9 + 4 + 9
+		fixed = 1 + 1 + colStatusW + colOCW + colCountryW + colLatencyW + colScoreW + 1 + 9 + 4 + 9
 	}
 	hostW := w - fixed
 	if hostW < 10 {
@@ -456,9 +458,17 @@ func (m *model) row(s vpn.Server, i int, w int) string {
 	}
 
 	var line string
-	if w < 64 {
+	ocRes := m.ocResults[s.HostName]
+	if w < 72 {
+		ocMark := ""
+		switch ocRes.Status {
+		case opencode.StatusUsable:
+			ocMark = " " + styleWorking.Render("●")
+		case opencode.StatusLimited:
+			ocMark = " " + styleWarn.Render("~")
+		}
 		line = fmt.Sprintf(" %s %s %-*s %s %s%-7s %-7s %-9s %-8s",
-			marker, icon, hostW, host,
+			marker, icon, hostW, host+ocMark,
 			status,
 			flag, country,
 			latency,
@@ -466,9 +476,10 @@ func (m *model) row(s vpn.Server, i int, w int) string {
 			sourceLabel(s.Source),
 		)
 	} else {
-		line = fmt.Sprintf(" %s %s %-*s %s %s%-9s %-8s %-7d %-9s %-8s",
+		line = fmt.Sprintf(" %s %s %-*s %s %s %s%-9s %-8s %-7d %-9s %-8s",
 			marker, icon, hostW, host,
 			status,
+			ocBadge(ocRes),
 			flag, country,
 			latency, s.Score,
 			protocolLabel(s),
@@ -518,7 +529,7 @@ func (m *model) detailPane(w int) string {
 	b.WriteString(truncate(line2, w) + "\n")
 	line3 := fmt.Sprintf("   transport %-7s  latency %-6s  provider %-8s  %s", transportLabel(s), latency, sourceLabel(s.Source), status)
 	b.WriteString(truncate(line3, w) + "\n")
-	line4 := "   verdict  " + info.style.Render(verdict)
+	line4 := fmt.Sprintf("   verdict   %-25s  opencode %s", info.style.Render(verdict), m.ocDetailString(s.HostName))
 	b.WriteString(truncate(line4, w) + "\n")
 	speed := s.SpeedLabel()
 	if speed == "" {
@@ -544,6 +555,11 @@ func (m *model) verdict(s vpn.Server, r vpn.ProbeResult) string {
 		return "reachable · OpenVPN handshake OK"
 	case vpn.ProbeAuthFailed:
 		return "reachable · credentials refused"
+	case vpn.ProbeNoEgress:
+		if r.Detail != "" {
+			return truncate(r.Detail, 55)
+		}
+		return "handshake OK · relay carries no traffic"
 	case vpn.ProbeChecking:
 		return "probe in flight…"
 	case vpn.ProbeUnreachable:
@@ -587,6 +603,11 @@ func (m *model) footer(w int) string {
 			if m.connect.exitGeo != "" {
 				b.WriteString(styleDim.Render(fmt.Sprintf(" %s %s", countryFlag(m.connect.exitCC), m.connect.exitGeo)))
 			}
+			if oc, ok := m.ocResults[s.HostName]; ok && oc.Status == opencode.StatusUsable {
+				b.WriteString(styleWorking.Render("  ● oc: ok"))
+			} else if ok && oc.Status == opencode.StatusLimited {
+				b.WriteString(styleWarn.Render("  ~ oc: 429"))
+			}
 		}
 		// Probe rounds are frozen while the tunnel is up (they would run
 		// through it and self-drop every relay); the tray shows that the
@@ -613,6 +634,7 @@ func (m *model) footer(w int) string {
 			b.WriteString("  [enter] connect")
 		}
 		b.WriteString("  [w] working-only")
+		b.WriteString("  [o/O] check oc")
 		fmt.Fprintf(&b, "  [s] sort: %s", sortModeName(m.sortMode))
 		if m.killSwitch != nil {
 			if m.killSwitch.Load() {

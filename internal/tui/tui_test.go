@@ -9,6 +9,7 @@ import (
 
 	"github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/davegallant/vpngate/pkg/opencode"
 	"github.com/davegallant/vpngate/pkg/vpn"
 	"github.com/muesli/termenv"
 )
@@ -26,6 +27,7 @@ func TestStatusIcon(t *testing.T) {
 	cases := map[vpn.ProbeStatus]string{
 		vpn.ProbeWorking:     "●",
 		vpn.ProbeAuthFailed:  "◐",
+		vpn.ProbeNoEgress:    "⊘",
 		vpn.ProbeChecking:    "…",
 		vpn.ProbeUnreachable: "○",
 		vpn.ProbeTimeout:     "◌",
@@ -134,10 +136,11 @@ func TestViewRendersStatusAndFooter(t *testing.T) {
 		results: map[string]vpn.ProbeResult{
 			"a": {Status: vpn.ProbeWorking, LatencyMs: 42},
 		},
+		ocResults:  map[string]opencode.Result{},
 		mode:       ModeBrowse,
 		round:      3,
 		cursorHost: "a",
-		width:      100,
+		width:      160,
 		height:     24,
 		quitting:   false,
 	}
@@ -956,6 +959,20 @@ func TestApplyConnLineTracksRealRelay(t *testing.T) {
 	if m.connect.connected {
 		t.Error("tunnel still flagged up after drop marker")
 	}
+
+	m.noEgress = vpn.NewNoEgressStore("", time.Minute)
+	m.applyConnLine("[vpngate] connected via bad")
+	m.applyConnLine("[vpngate] no data path via bad")
+	if !m.noEgress.Is("bad") {
+		t.Error("no-data-path marker was not stored")
+	}
+	if got := m.results["bad"].Status; got != vpn.ProbeNoEgress {
+		t.Errorf("no-data-path marker did not set status: %q", got)
+	}
+	m.applyConnLine("Relay bad has no data path, trying next relay…")
+	if m.connect.connected {
+		t.Error("tunnel still flagged up after no-data-path marker")
+	}
 }
 
 // TestParseExitLine verifies the exit marker payload split.
@@ -1086,4 +1103,140 @@ func TestSortModes(t *testing.T) {
 	m.sortMode = sortModeWorst
 	m.orderRound = ^uint64(0)
 	want("c", "a", "b")
+}
+
+func TestOpenCodeBadgeAndDetail(t *testing.T) {
+	usableRes := opencode.Result{Status: opencode.StatusUsable, LatencyMs: 45, CheckedAt: time.Now()}
+	limitedRes := opencode.Result{Status: opencode.StatusLimited, LatencyMs: 50, CheckedAt: time.Now()}
+	unknownRes := opencode.Result{Status: opencode.StatusUnknown}
+
+	assertBadgeUsable := ocBadge(usableRes)
+	if !strings.Contains(assertBadgeUsable, "● OK") {
+		t.Errorf("expected usable badge to contain ● OK, got %q", assertBadgeUsable)
+	}
+
+	assertBadgeLimited := ocBadge(limitedRes)
+	if !strings.Contains(assertBadgeLimited, "~ 429") {
+		t.Errorf("expected limited badge to contain ~ 429, got %q", assertBadgeLimited)
+	}
+
+	assertBadgeUnknown := ocBadge(unknownRes)
+	if !strings.Contains(assertBadgeUnknown, "-") {
+		t.Errorf("expected unknown badge to contain -, got %q", assertBadgeUnknown)
+	}
+
+	m := &model{
+		servers: []vpn.Server{testServer("node1")},
+		ocResults: map[string]opencode.Result{
+			"node1": usableRes,
+		},
+		results: map[string]vpn.ProbeResult{
+			"node1": {Status: vpn.ProbeWorking, LatencyMs: 40},
+		},
+	}
+	detail := m.ocDetailString("node1")
+	if !strings.Contains(detail, "usable") {
+		t.Errorf("expected detail to contain usable, got %q", detail)
+	}
+}
+
+func TestOpenCodeErrorBadges(t *testing.T) {
+	cases := map[string]string{
+		"tunnel: TLS handshake failed":  "? tun",
+		"timeout":                       "? t/o",
+		"no route via tunnel (1.2.3.4)": "? net",
+		"probe image missing: run just": "? img",
+		"docker: exit status 1":         "? dkr",
+		"probe: no status":              "? nil",
+		"HTTP 503 (1.2.3.4)":            "? 5xx",
+		"HTTP 418 (1.2.3.4)":            "? 4xx",
+		"probe: EOF":                    "? prb",
+		"something else":                "? err",
+	}
+	for detail, want := range cases {
+		got := ocBadge(opencode.Result{Status: opencode.StatusError, Detail: detail})
+		if !strings.Contains(got, want) {
+			t.Errorf("detail %q: expected badge %q, got %q", detail, want, got)
+		}
+	}
+}
+
+func TestOpenCodeSortAndFilter(t *testing.T) {
+	s1 := testServer("node1")
+	s2 := testServer("node2")
+	m := &model{
+		servers: []vpn.Server{s1, s2},
+		results: map[string]vpn.ProbeResult{
+			"node1": {Status: vpn.ProbeWorking, LatencyMs: 100},
+			"node2": {Status: vpn.ProbeWorking, LatencyMs: 50},
+		},
+		ocResults: map[string]opencode.Result{
+			"node1": {Status: opencode.StatusUsable, CheckedAt: time.Now()},
+			"node2": {Status: opencode.StatusLimited, CheckedAt: time.Now()},
+		},
+		mode:       ModeBrowse,
+		sortMode:   sortModeOpenCode,
+		round:      1,
+		orderRound: ^uint64(0),
+	}
+
+	// In sortModeOpenCode, node1 (usable) must come before node2 even though node2 has lower ping
+	servers := m.displayServers()
+	if len(servers) != 2 || servers[0].HostName != "node1" {
+		t.Errorf("expected node1 first under sortModeOpenCode, got %+v", servers)
+	}
+
+	// Filter by "oc" must keep only node1
+	m.filter = "oc"
+	filtered := m.displayServers()
+	if len(filtered) != 1 || filtered[0].HostName != "node1" {
+		t.Errorf("expected only node1 when filtering by 'oc', got %+v", filtered)
+	}
+}
+
+func TestOpenCodeApplyConnLine(t *testing.T) {
+	s := testServer("target-relay")
+	m := &model{
+		servers:   []vpn.Server{s},
+		ocResults: make(map[string]opencode.Result),
+		connect:   &connectState{server: s},
+	}
+
+	m.applyConnLine("[vpngate] opencode: usable (45ms)")
+	res, ok := m.ocResults["target-relay"]
+	if !ok || res.Status != opencode.StatusUsable {
+		t.Errorf("expected target-relay to be marked usable, got %+v", res)
+	}
+
+	m.applyConnLine("[vpngate] opencode: limit reached (429)")
+	res = m.ocResults["target-relay"]
+	if res.Status != opencode.StatusLimited {
+		t.Errorf("expected target-relay to be marked limited, got %+v", res)
+	}
+}
+
+func TestOpenCodeKeys(t *testing.T) {
+	s := testServer("test-server")
+	m := &model{
+		servers:   []vpn.Server{s},
+		results:   map[string]vpn.ProbeResult{"test-server": {Status: vpn.ProbeWorking}},
+		ocResults: make(map[string]opencode.Result),
+		mode:      ModeBrowse,
+	}
+
+	// 'o' triggers check on selected server
+	_, cmd := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'o'}})
+	if cmd == nil && !opencode.HasDocker() {
+		// Expected if docker not installed
+	} else if cmd == nil {
+		t.Error("expected non-nil cmd from 'o' key")
+	}
+
+	// 'O' triggers batch check on working servers
+	_, cmdAll := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'O'}})
+	if cmdAll == nil && !opencode.HasDocker() {
+		// Expected if docker not installed
+	} else if cmdAll == nil {
+		t.Error("expected non-nil cmd from 'O' key")
+	}
 }

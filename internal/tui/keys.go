@@ -2,6 +2,7 @@ package tui
 
 import (
 	"github.com/charmbracelet/bubbletea"
+	"github.com/davegallant/vpngate/pkg/opencode"
 	"github.com/davegallant/vpngate/pkg/vpn"
 )
 
@@ -153,10 +154,51 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "w":
 		m.workingOnly = !m.workingOnly
 	case "s":
-		m.sortMode = (m.sortMode + 1) % 3
+		m.sortMode = (m.sortMode + 1) % 4
 		// Re-derive the order immediately instead of waiting for the next
 		// probe round; an explicit user sort wins over the freeze.
 		m.orderRound = ^uint64(0)
+	case "o":
+		list := m.displayServers()
+		if len(list) == 0 {
+			return m, m.tickIfNeeded()
+		}
+		if !opencode.HasDocker() {
+			m.blockMsg = "Docker is required for OpenCode checks"
+			return m, m.tickIfNeeded()
+		}
+		s := list[m.cursorIndex()]
+		if m.connect != nil && m.connect.connected {
+			// Connected: re-check current relay through the live tunnel.
+			return m, m.triggerOpenCodeCheck(m.connect.server, false)
+		}
+		// Not connected: check node under cursor in isolated Docker container.
+		return m, m.triggerOpenCodeCheck(s, true)
+
+	case "O":
+		// Shift+O: check all reachable/working relays via isolated Docker.
+		// This must stay on Docker even while a connection is live: using the
+		// active tunnel would test every relay from the same exit IP and
+		// falsely mark them all with that IP's verdict.
+		list := m.displayServers()
+		if len(list) == 0 {
+			return m, m.tickIfNeeded()
+		}
+		if !opencode.HasDocker() {
+			m.blockMsg = "Docker is required for OpenCode checks"
+			return m, m.tickIfNeeded()
+		}
+		workingServers := make([]vpn.Server, 0, len(list))
+		for _, s := range list {
+			if res, ok := m.results[s.HostName]; ok && res.Status == vpn.ProbeWorking {
+				workingServers = append(workingServers, s)
+			}
+		}
+		if len(workingServers) == 0 {
+			workingServers = list
+		}
+		return m, m.triggerOpenCodeCheckAll(workingServers)
+
 	case "r":
 		m.monitor.ForceRound()
 	case "x", "K":

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math/rand"
 	"net"
 	"net/http"
 	"os"
@@ -261,7 +260,7 @@ func (a *serveAPI) handleServersHealth(w http.ResponseWriter, r *http.Request) {
 			health = "working"
 		case vpn.ProbeChecking:
 			health = "checking"
-		case vpn.ProbeAuthFailed, vpn.ProbeUnreachable, vpn.ProbeTimeout, vpn.ProbeError:
+		case vpn.ProbeAuthFailed, vpn.ProbeUnreachable, vpn.ProbeTimeout, vpn.ProbeError, vpn.ProbeNoEgress:
 			health = "failed"
 		}
 		out[host] = map[string]any{
@@ -449,7 +448,7 @@ func (a *serveAPI) handleConnect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if req.Random {
-			initial = filtered[rand.Intn(len(filtered))]
+			initial = pickRandomServer(filtered, newNoEgressStore())
 		} else {
 			initial = filtered[0]
 		}
@@ -600,6 +599,7 @@ func newServeSupervisor(servers []vpn.Server, initial vpn.Server, protocol, tran
 		killSwitch: killSwitch,
 		logFile:    logFile,
 		server:     initial,
+		noEgress:   newNoEgressStore(),
 	}
 	s.control = daemon.NewControlServer(controlLn, s.handleStatus, s.handleStop)
 	go s.control.Serve()
@@ -680,7 +680,7 @@ func apiServerView(s vpn.Server, res *vpn.ProbeResult) apiServer {
 			view.LatencyMs = res.LatencyMs
 		case vpn.ProbeChecking:
 			view.Health = "checking"
-		case vpn.ProbeAuthFailed, vpn.ProbeUnreachable, vpn.ProbeTimeout, vpn.ProbeError:
+		case vpn.ProbeAuthFailed, vpn.ProbeUnreachable, vpn.ProbeTimeout, vpn.ProbeError, vpn.ProbeNoEgress:
 			view.Health = "failed"
 		default:
 			view.Health = "unknown"

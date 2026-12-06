@@ -2,10 +2,11 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/charmbracelet/bubbletea"
-
+	"github.com/davegallant/vpngate/pkg/opencode"
 	"github.com/davegallant/vpngate/pkg/vpn"
 )
 
@@ -21,16 +22,25 @@ func Run(ctx context.Context, opts Options) (vpn.Server, bool, error) {
 	mon.Start()
 	defer mon.Stop()
 
+	ocChecker := opts.OpenCodeChecker
+	if ocChecker == nil {
+		ocChecker = opencode.NewChecker()
+	}
+	ocResults := ocChecker.GetAll()
+
 	m := &model{
 		servers:     opts.Servers,
 		monitor:     mon,
 		results:     make(map[string]vpn.ProbeResult),
+		ocChecker:   ocChecker,
+		ocResults:   ocResults,
 		mode:        opts.Mode,
 		watch:       opts.Watch,
 		ctx:         ctx,
 		connectFn:   opts.ConnectFn,
 		healthPause: opts.HealthPause,
 		killSwitch:  opts.KillSwitch,
+		noEgress:    opts.NoEgress,
 		priv:        detectPrivilege(),
 	}
 
@@ -173,6 +183,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.round = msg.round
 		}
 		m.results = msg.results
+		m.applyNoEgressOverlay()
 		if !m.userMoved && len(m.servers) > 0 {
 			// Auto-follow the best server until the user moves.
 			list := m.displayServers()
@@ -187,8 +198,29 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.globeDirty = true
 		return m, m.tickIfNeeded()
 
+	case ocResultMsg:
+		m.ocResults[msg.host] = msg.result
+		if msg.result.Status == opencode.StatusError {
+			m.blockMsg = fmt.Sprintf("opencode %s: %s", msg.host, msg.result.Detail)
+		}
+		return m, m.tickIfNeeded()
+
+	case ocBatchResultMsg:
+		// Propagate one Docker result to all servers sharing the same exit IP.
+		for _, h := range msg.hosts {
+			m.ocResults[h] = msg.result
+		}
+		if msg.result.Status == opencode.StatusError && len(msg.hosts) > 0 {
+			suffix := ""
+			if len(msg.hosts) > 1 {
+				suffix = fmt.Sprintf(" (+%d relays)", len(msg.hosts)-1)
+			}
+			m.blockMsg = fmt.Sprintf("opencode %s%s: %s", msg.hosts[0], suffix, msg.result.Detail)
+		}
+		return m, m.tickIfNeeded()
+
 	case connMsg:
-		if m.connect == nil {
+		if m.connect == nil || (msg.id != 0 && msg.id != m.connID) {
 			return m, m.tickIfNeeded()
 		}
 		if msg.done {

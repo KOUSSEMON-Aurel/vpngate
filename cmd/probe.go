@@ -80,6 +80,7 @@ func runTuiPicker(ctx context.Context, servers []vpn.Server) (vpn.Server, bool, 
 		Interval:    flagWatchInterval,
 		Mode:        tui.ModeSelect,
 		Watch:       flagWatch,
+		NoEgress:    newNoEgressStore(),
 	})
 }
 
@@ -94,6 +95,7 @@ func runTuiBrowse(ctx context.Context, servers []vpn.Server, concurrency int, ti
 		Interval:    interval,
 		Mode:        tui.ModeBrowse,
 		Watch:       flagWatch,
+		NoEgress:    newNoEgressStore(),
 	})
 	return err
 }

@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 
 	"github.com/davegallant/vpngate/pkg/daemon"
+	"github.com/davegallant/vpngate/pkg/vpn"
 )
 
 func TestReserveLoopbackAddr(t *testing.T) {
@@ -155,4 +157,92 @@ func TestWaitForConnectedManagementClosed(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "management interface closed")
 	assert.False(t, errors.Is(err, errTunnelStopped), "a closed socket with no stop requested is not a clean stop")
+}
+
+func TestVerifyDataPathRetriesTransientFailure(t *testing.T) {
+	oldCheck, oldDelay := tunnelHealthCheck, dataPathRetryDelay
+	tunnelHealthCheck = func() error {
+		tunnelHealthCheck = func() error { return nil }
+		return errors.New("routes still settling")
+	}
+	dataPathRetryDelay = 0
+	defer func() { tunnelHealthCheck, dataPathRetryDelay = oldCheck, oldDelay }()
+
+	if err := (&supervisor{}).verifyDataPath(vpn.Server{HostName: "relay"}); err != nil {
+		t.Fatalf("expected transient failure to be retried, got %v", err)
+	}
+}
+
+func TestVerifyDataPathMarksNoEgressAfterFailures(t *testing.T) {
+	oldCheck, oldDelay := tunnelHealthCheck, dataPathRetryDelay
+	tunnelHealthCheck = func() error { return errors.New("no response from any endpoint") }
+	dataPathRetryDelay = 0
+	defer func() { tunnelHealthCheck, dataPathRetryDelay = oldCheck, oldDelay }()
+
+	store := vpn.NewNoEgressStore("", time.Minute)
+	s := &supervisor{noEgress: store}
+	err := s.verifyDataPath(vpn.Server{HostName: "dead-relay"})
+	if err == nil || !strings.Contains(err.Error(), "carried no traffic") {
+		t.Fatalf("expected a data-path error, got %v", err)
+	}
+	if !store.Is("dead-relay") {
+		t.Error("failed relay was not marked as no-egress")
+	}
+}
+
+func TestWatchTunnelReturnsWhenProcessExits(t *testing.T) {
+	old := daemonHealthInterval
+	daemonHealthInterval = time.Hour
+	defer func() { daemonHealthInterval = old }()
+
+	want := errors.New("openvpn exited")
+	got := (&supervisor{}).watchTunnel(
+		func() error { return want },
+		func() {},
+		func() {},
+	)
+	if !errors.Is(got, want) {
+		t.Fatalf("expected wait error, got %v", got)
+	}
+}
+
+func TestWatchTunnelDisconnectsAfterRepeatedFailures(t *testing.T) {
+	oldInterval, oldCheck := daemonHealthInterval, tunnelHealthCheck
+	daemonHealthInterval = 2 * time.Millisecond
+	tunnelHealthCheck = func() error { return errors.New("no response from any endpoint") }
+	defer func() { daemonHealthInterval, tunnelHealthCheck = oldInterval, oldCheck }()
+
+	s := &supervisor{}
+	release := make(chan struct{})
+	var once sync.Once
+	disconnected := make(chan struct{}, 1)
+	forceStopped := make(chan struct{}, 1)
+
+	result := make(chan error, 1)
+	go func() {
+		result <- s.watchTunnel(
+			func() error { <-release; return nil },
+			func() { once.Do(func() { close(release) }); disconnected <- struct{}{} },
+			func() { forceStopped <- struct{}{}; once.Do(func() { close(release) }) },
+		)
+	}()
+
+	select {
+	case err := <-result:
+		if err == nil || !strings.Contains(err.Error(), "no response from any endpoint") {
+			t.Fatalf("expected a data-path error, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watchdog did not stop a dead tunnel")
+	}
+	select {
+	case <-disconnected:
+	default:
+		t.Error("watchdog did not ask openvpn to disconnect")
+	}
+	select {
+	case <-forceStopped:
+		t.Error("watchdog killed openvpn even though it exited after disconnect")
+	default:
+	}
 }
