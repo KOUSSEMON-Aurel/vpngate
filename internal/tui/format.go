@@ -20,6 +20,8 @@ func statusInfoFor(st vpn.ProbeStatus) statusInfo {
 		return statusInfo{"working", styleWorking, 0}
 	case vpn.ProbeAuthFailed:
 		return statusInfo{"auth failed", styleWarn, 1}
+	case vpn.ProbeNoEgress:
+		return statusInfo{"no egress", styleWarn, 1}
 	case vpn.ProbeChecking:
 		return statusInfo{"checking", styleChecking, 2}
 	case vpn.ProbeUnreachable:
@@ -40,6 +42,8 @@ func statusIcon(status vpn.ProbeStatus) string {
 		return "●"
 	case vpn.ProbeAuthFailed:
 		return "◐"
+	case vpn.ProbeNoEgress:
+		return "⊘"
 	case vpn.ProbeChecking:
 		return "…"
 	case vpn.ProbeUnreachable:

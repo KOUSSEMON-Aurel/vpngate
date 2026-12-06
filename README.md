@@ -274,7 +274,7 @@ docker build -t vpngate-oc-probe docker/opencode-probe
 
 L'image épingle Bun 1.4.4, la version utilisée par OpenCode 1.19.5. Si OpenCode est mis à jour, reconstruire l'image avec la version correspondante.
 
-Badges : `● OK` (quota disponible), `~ 429` (IP déjà limitée), `! CF` (Cloudflare), `? err` (tunnel ou image absent).
+Badges : `● OK` (quota disponible), `~ 429` (IP déjà limitée), `! CF` (Cloudflare). En cas d'échec, le badge indique la cause : `? tun` (tunnel), `? t/o` (timeout), `? img` (image absente), `? dkr` (Docker), `? net` (pas de route), `? 5xx`/`? 4xx` (HTTP), `? err` (autre). Le détail complet s'affiche dans le panneau et le pied de page.
 
 ## Garde-fou du tunnel connecté
 

@@ -47,6 +47,6 @@ func runWarp() error {
 	defer stop()
 
 	return vpn.WarpConnect(ctx, flagWgcfConfig, os.Stdout, func() {
-		verifyTunnel(ctx, func(s string) { fmt.Println(s) })
+		_ = verifyTunnel(ctx, func(s string) { fmt.Println(s) })
 	})
 }

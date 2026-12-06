@@ -555,6 +555,11 @@ func (m *model) verdict(s vpn.Server, r vpn.ProbeResult) string {
 		return "reachable · OpenVPN handshake OK"
 	case vpn.ProbeAuthFailed:
 		return "reachable · credentials refused"
+	case vpn.ProbeNoEgress:
+		if r.Detail != "" {
+			return truncate(r.Detail, 55)
+		}
+		return "handshake OK · relay carries no traffic"
 	case vpn.ProbeChecking:
 		return "probe in flight…"
 	case vpn.ProbeUnreachable:

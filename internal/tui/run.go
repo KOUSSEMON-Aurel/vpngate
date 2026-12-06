@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/charmbracelet/bubbletea"
@@ -39,6 +40,7 @@ func Run(ctx context.Context, opts Options) (vpn.Server, bool, error) {
 		connectFn:   opts.ConnectFn,
 		healthPause: opts.HealthPause,
 		killSwitch:  opts.KillSwitch,
+		noEgress:    opts.NoEgress,
 		priv:        detectPrivilege(),
 	}
 
@@ -181,6 +183,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.round = msg.round
 		}
 		m.results = msg.results
+		m.applyNoEgressOverlay()
 		if !m.userMoved && len(m.servers) > 0 {
 			// Auto-follow the best server until the user moves.
 			list := m.displayServers()
@@ -197,12 +200,22 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case ocResultMsg:
 		m.ocResults[msg.host] = msg.result
+		if msg.result.Status == opencode.StatusError {
+			m.blockMsg = fmt.Sprintf("opencode %s: %s", msg.host, msg.result.Detail)
+		}
 		return m, m.tickIfNeeded()
 
 	case ocBatchResultMsg:
 		// Propagate one Docker result to all servers sharing the same exit IP.
 		for _, h := range msg.hosts {
 			m.ocResults[h] = msg.result
+		}
+		if msg.result.Status == opencode.StatusError && len(msg.hosts) > 0 {
+			suffix := ""
+			if len(msg.hosts) > 1 {
+				suffix = fmt.Sprintf(" (+%d relays)", len(msg.hosts)-1)
+			}
+			m.blockMsg = fmt.Sprintf("opencode %s%s: %s", msg.hosts[0], suffix, msg.result.Detail)
 		}
 		return m, m.tickIfNeeded()
 

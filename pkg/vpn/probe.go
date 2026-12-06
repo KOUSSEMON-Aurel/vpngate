@@ -41,6 +41,10 @@ const (
 	ProbeTimeout ProbeStatus = "timeout"
 	// ProbeError means the probe itself failed (missing binary, bad config).
 	ProbeError ProbeStatus = "error"
+	// ProbeNoEgress means the relay accepted the tunnel and pushed its
+	// config, but a live connection found no HTTPS egress through it. It is
+	// a runtime verdict recorded by connect, not by the handshake probe.
+	ProbeNoEgress ProbeStatus = "no_egress"
 )
 
 // ProbeResult is the outcome of verifying a single server.

@@ -172,7 +172,7 @@ func (m *model) statusCounts() (done, working, checking, down int) {
 			working++
 		case vpn.ProbeChecking, "":
 			checking++
-		case vpn.ProbeUnreachable, vpn.ProbeTimeout, vpn.ProbeError:
+		case vpn.ProbeUnreachable, vpn.ProbeTimeout, vpn.ProbeError, vpn.ProbeNoEgress:
 			done++
 			down++
 		case vpn.ProbeAuthFailed:

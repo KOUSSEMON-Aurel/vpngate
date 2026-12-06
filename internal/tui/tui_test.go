@@ -27,6 +27,7 @@ func TestStatusIcon(t *testing.T) {
 	cases := map[vpn.ProbeStatus]string{
 		vpn.ProbeWorking:     "●",
 		vpn.ProbeAuthFailed:  "◐",
+		vpn.ProbeNoEgress:    "⊘",
 		vpn.ProbeChecking:    "…",
 		vpn.ProbeUnreachable: "○",
 		vpn.ProbeTimeout:     "◌",
@@ -958,6 +959,20 @@ func TestApplyConnLineTracksRealRelay(t *testing.T) {
 	if m.connect.connected {
 		t.Error("tunnel still flagged up after drop marker")
 	}
+
+	m.noEgress = vpn.NewNoEgressStore("", time.Minute)
+	m.applyConnLine("[vpngate] connected via bad")
+	m.applyConnLine("[vpngate] no data path via bad")
+	if !m.noEgress.Is("bad") {
+		t.Error("no-data-path marker was not stored")
+	}
+	if got := m.results["bad"].Status; got != vpn.ProbeNoEgress {
+		t.Errorf("no-data-path marker did not set status: %q", got)
+	}
+	m.applyConnLine("Relay bad has no data path, trying next relay…")
+	if m.connect.connected {
+		t.Error("tunnel still flagged up after no-data-path marker")
+	}
 }
 
 // TestParseExitLine verifies the exit marker payload split.
@@ -1122,6 +1137,27 @@ func TestOpenCodeBadgeAndDetail(t *testing.T) {
 	detail := m.ocDetailString("node1")
 	if !strings.Contains(detail, "usable") {
 		t.Errorf("expected detail to contain usable, got %q", detail)
+	}
+}
+
+func TestOpenCodeErrorBadges(t *testing.T) {
+	cases := map[string]string{
+		"tunnel: TLS handshake failed":  "? tun",
+		"timeout":                       "? t/o",
+		"no route via tunnel (1.2.3.4)": "? net",
+		"probe image missing: run just": "? img",
+		"docker: exit status 1":         "? dkr",
+		"probe: no status":              "? nil",
+		"HTTP 503 (1.2.3.4)":            "? 5xx",
+		"HTTP 418 (1.2.3.4)":            "? 4xx",
+		"probe: EOF":                    "? prb",
+		"something else":                "? err",
+	}
+	for detail, want := range cases {
+		got := ocBadge(opencode.Result{Status: opencode.StatusError, Detail: detail})
+		if !strings.Contains(got, want) {
+			t.Errorf("detail %q: expected badge %q, got %q", detail, want, got)
+		}
 	}
 }
 

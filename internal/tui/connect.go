@@ -184,6 +184,23 @@ func (m *model) connStatus() (string, lipgloss.Style) {
 	}
 }
 
+// applyNoEgressOverlay replaces a probe verdict with the last known data-path
+// failure. The monitor only verifies the OpenVPN handshake, so without this
+// overlay a relay that accepts sessions but drops every packet would turn
+// green again on the next probe round. The overlay disappears when the store
+// entry expires.
+func (m *model) applyNoEgressOverlay() {
+	if m.noEgress == nil || len(m.results) == 0 {
+		return
+	}
+	for _, host := range m.noEgress.ActiveHosts() {
+		m.results[host] = vpn.ProbeResult{
+			Status: vpn.ProbeNoEgress,
+			Detail: "tunnel initialized but carried no traffic",
+		}
+	}
+}
+
 // applyConnLine interprets the structured markers the connect pipeline
 // emits on top of raw openvpn output: which relay actually initialized
 // the tunnel, the verified real egress (IP, country), and tunnel drops.
@@ -252,6 +269,23 @@ func (m *model) applyConnLine(line string) {
 			}
 		}
 	case strings.Contains(line, "tunnel dropped"):
+		cs.connected = false
+		m.globeDirty = true
+	case strings.HasPrefix(line, "[vpngate] no data path via "):
+		host := strings.TrimSpace(strings.TrimPrefix(line, "[vpngate] no data path via "))
+		if host != "" {
+			if m.noEgress != nil {
+				m.noEgress.Mark(host)
+			}
+			m.results[host] = vpn.ProbeResult{
+				Status: vpn.ProbeNoEgress,
+				Detail: "tunnel initialized but carried no traffic",
+			}
+			m.globeDirty = true
+		}
+	case strings.Contains(line, "has no data path"):
+		// The relay initialized but carries no traffic; connectWithRetry
+		// is already moving to the next candidate.
 		cs.connected = false
 		m.globeDirty = true
 	}

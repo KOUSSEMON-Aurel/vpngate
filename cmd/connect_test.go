@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/davegallant/vpngate/pkg/daemon"
 	"github.com/davegallant/vpngate/pkg/vpn"
 )
 
@@ -159,6 +160,33 @@ func TestConnectWithRetryAllFail(t *testing.T) {
 	assert.Contains(t, err.Error(), "all 2 attempted relays failed")
 	assert.Contains(t, err.Error(), "refused the connection")
 	assert.Contains(t, strings.Join(emitted, "\n"), "trying next relay")
+}
+
+// TestConnectWithRetryNoEgressFailsOver verifies a relay that initializes
+// but does not carry traffic is abandoned immediately instead of being kept
+// alive until the watchdog gives up.
+func TestConnectWithRetryNoEgressFailsOver(t *testing.T) {
+	fakeOpenVPNBin(t)
+	connectStartupDeadline = 2 * time.Second
+	oldCheck := tunnelHealthCheck
+	t.Cleanup(func() {
+		connectStartupDeadline = 40 * time.Second
+		tunnelHealthCheck = oldCheck
+	})
+	tunnelHealthCheck = func() error { return errors.New("no egress") }
+
+	var emitted []string
+	err := connectWithRetry(
+		context.Background(),
+		[]vpn.Server{fakeServer("ok1"), fakeServer("ok2")},
+		func(s string) { emitted = append(emitted, s) },
+		&tunnelHealth{},
+	)
+
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "no data path through the relay")
+	assert.Contains(t, strings.Join(emitted, "\n"), "has no data path, trying next relay")
+	assert.NotContains(t, strings.Join(emitted, "\n"), "tunnel appears dead")
 }
 
 // TestConnectWithRetrySlowThenSuccess verifies the startup deadline
@@ -633,4 +661,34 @@ func TestForwardableConnectArgsKillSwitch(t *testing.T) {
 	assert.Contains(t, args, "--kill-switch")
 }
 
+// TestWithConnectLogTeesOutput verifies connection events are persisted while
+// still reaching the original emitter.
+func TestWithConnectLogTeesOutput(t *testing.T) {
+	t.Setenv(daemon.DirEnvVar, t.TempDir())
 
+	var got []string
+	emit, closeLog := withConnectLog(func(line string) {
+		got = append(got, line)
+	})
+	emit("switch relay-a -> relay-b")
+	emit("health check failed (5/5)")
+	closeLog()
+
+	data, err := os.ReadFile(connectLogPath())
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "switch relay-a -> relay-b")
+	assert.Contains(t, string(data), "health check failed (5/5)")
+	assert.Equal(t, []string{"switch relay-a -> relay-b", "health check failed (5/5)"}, got)
+}
+
+func TestMarkNoEgressFromLine(t *testing.T) {
+	store := vpn.NewNoEgressStore("", time.Minute)
+	markNoEgressFromLine(store, "[vpngate] no data path via relay.example")
+	if !store.Is("relay.example") {
+		t.Fatal("structured no-data-path marker was not recorded")
+	}
+	markNoEgressFromLine(store, "Relay other.example has no data path, trying next relay…")
+	if store.Len() != 1 {
+		t.Fatalf("unexpected marks: %v", store.ActiveHosts())
+	}
+}

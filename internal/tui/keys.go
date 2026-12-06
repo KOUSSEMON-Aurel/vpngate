@@ -177,6 +177,9 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "O":
 		// Shift+O: check all reachable/working relays via isolated Docker.
+		// This must stay on Docker even while a connection is live: using the
+		// active tunnel would test every relay from the same exit IP and
+		// falsely mark them all with that IP's verdict.
 		list := m.displayServers()
 		if len(list) == 0 {
 			return m, m.tickIfNeeded()
@@ -185,7 +188,6 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.blockMsg = "Docker is required for OpenCode checks"
 			return m, m.tickIfNeeded()
 		}
-		useDocker := (m.connect == nil || !m.connect.connected)
 		workingServers := make([]vpn.Server, 0, len(list))
 		for _, s := range list {
 			if res, ok := m.results[s.HostName]; ok && res.Status == vpn.ProbeWorking {
@@ -195,8 +197,7 @@ func (m *model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if len(workingServers) == 0 {
 			workingServers = list
 		}
-		return m, m.triggerOpenCodeCheckAll(workingServers, useDocker)
-
+		return m, m.triggerOpenCodeCheckAll(workingServers)
 
 	case "r":
 		m.monitor.ForceRound()

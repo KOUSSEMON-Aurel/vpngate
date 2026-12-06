@@ -50,6 +50,11 @@ type Options struct {
 	KillSwitch *atomic.Bool
 	// OpenCodeChecker, when non-nil, tracks OpenCode free model availability.
 	OpenCodeChecker *opencode.Checker
+	// NoEgress, when non-nil, is the shared store of relays that accepted a
+	// tunnel but recently forwarded no traffic. The TUI overlays those
+	// relays, deprioritizes them, and records new failures discovered by a
+	// live connection.
+	NoEgress *vpn.NoEgressStore
 }
 
 // connMsg streams one output line from an in-TUI connection, or marks its
@@ -130,6 +135,7 @@ type model struct {
 	pendingH     int
 	ctx          context.Context
 	connectFn    func(ctx context.Context, server vpn.Server, results map[string]vpn.ProbeResult, emit func(string)) error
+	noEgress     *vpn.NoEgressStore
 	// healthPause is the shared pause switch of the live-tunnel watchdog,
 	// toggled with the p key while a connection is up. Nil hides the toggle.
 	healthPause *atomic.Bool

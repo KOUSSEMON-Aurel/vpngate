@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/charmbracelet/bubbletea"
@@ -23,9 +24,36 @@ func ocBadge(r opencode.Result) string {
 	case opencode.StatusBlocked:
 		return styleWarn.Render("! CF ")
 	case opencode.StatusError:
-		return styleDim.Render("? err")
+		return styleDim.Render(ocErrorBadge(r.Detail))
 	default:
 		return styleDim.Render("-    ")
+	}
+}
+
+// ocErrorBadge turns a probe failure detail into a compact five-cell badge.
+func ocErrorBadge(detail string) string {
+	d := strings.ToLower(detail)
+	switch {
+	case strings.Contains(d, "no route"):
+		return "? net"
+	case strings.Contains(d, "image missing"):
+		return "? img"
+	case strings.Contains(d, "tunnel"):
+		return "? tun"
+	case strings.Contains(d, "timeout"):
+		return "? t/o"
+	case strings.Contains(d, "no status"):
+		return "? nil"
+	case strings.Contains(d, "docker"):
+		return "? dkr"
+	case strings.Contains(d, "http 5"):
+		return "? 5xx"
+	case strings.Contains(d, "http 4"):
+		return "? 4xx"
+	case strings.Contains(d, "probe:"):
+		return "? prb"
+	default:
+		return "? err"
 	}
 }
 
@@ -83,12 +111,16 @@ func (m *model) triggerOpenCodeCheck(s vpn.Server, useDocker bool) tea.Cmd {
 
 // triggerOpenCodeCheckAll queues checks for all provided servers.
 //
-// For Docker mode the function deduplicates by exit IP address: multiple
-// VPNGate relays often share the same public egress IP (e.g. Softether
-// pools).  Testing each one independently wastes containers and yields
-// identical verdicts.  Instead we test one representative per unique IP
-// and propagate the result to every server that shares that IP.
-func (m *model) triggerOpenCodeCheckAll(servers []vpn.Server, useDocker bool) tea.Cmd {
+// Checks always run in isolated Docker containers, including while a
+// connection is live. Testing through the active tunnel would give every
+// relay the current exit IP's verdict instead of testing each relay.
+//
+// The function deduplicates by IP address: multiple VPNGate relays often
+// share the same public egress IP (e.g. Softether pools). Testing each one
+// independently wastes containers and yields identical verdicts. Instead we
+// test one representative per unique IP and propagate the result to every
+// server that shares that IP.
+func (m *model) triggerOpenCodeCheckAll(servers []vpn.Server) tea.Cmd {
 	if len(servers) == 0 {
 		return nil
 	}
@@ -103,20 +135,7 @@ func (m *model) triggerOpenCodeCheckAll(servers []vpn.Server, useDocker bool) te
 	}
 	checker := m.ocChecker
 
-	if !useDocker {
-		// Live-tunnel mode: one sequential check per host via the active tunnel.
-		cmds := make([]tea.Cmd, len(servers))
-		for i, s := range servers {
-			srv := s
-			cmds[i] = func() tea.Msg {
-				res := checker.CheckHostDocker(context.Background(), srv.HostName)
-				return ocResultMsg{host: srv.HostName, result: res}
-			}
-		}
-		return tea.Batch(cmds...)
-	}
-
-	// Docker mode: group servers by exit IP.
+	// Group servers by IP.
 	// ipToHosts maps exit IP → all hostnames that share that IP.
 	ipToHosts := make(map[string][]string)
 	ipToServer := make(map[string]vpn.Server) // one representative per IP
