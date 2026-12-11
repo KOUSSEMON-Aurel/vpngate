@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	osexec "os/exec"
@@ -14,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	opencodeprobe "github.com/davegallant/vpngate/docker/opencode-probe"
 )
 
 // Status represents the availability of OpenCode free AI models through a node.
@@ -176,13 +179,13 @@ func CheckServerDocker(ctx context.Context, configBase64 string) Result {
 	}
 	_ = tmpFile.Close()
 
+	if ready, detail := dockerProbeReady(ctx); !ready {
+		return Result{Status: StatusError, Detail: detail, CheckedAt: time.Now()}
+	}
+
 	start := time.Now()
 	timeoutCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-
-	if ready, detail := dockerProbeReady(timeoutCtx); !ready {
-		return Result{Status: StatusError, Detail: detail, CheckedAt: time.Now()}
-	}
 
 	script := `
 openvpn --config /etc/openvpn/client.ovpn --verb 3 --data-ciphers AES-128-CBC > /tmp/vpn.log 2>&1 &
@@ -221,13 +224,13 @@ bun /probe.ts
 // running the same Bun client inside a Docker container sharing the host
 // network namespace.
 func ProbeConnectedDocker(ctx context.Context) Result {
+	if ready, detail := dockerProbeReady(ctx); !ready {
+		return Result{Status: StatusError, Detail: detail, CheckedAt: time.Now()}
+	}
+
 	start := time.Now()
 	timeoutCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-
-	if ready, detail := dockerProbeReady(timeoutCtx); !ready {
-		return Result{Status: StatusError, Detail: detail, CheckedAt: time.Now()}
-	}
 
 	cmd := osexec.CommandContext(timeoutCtx, "docker", "run", "--rm",
 		"--network", "host",
@@ -238,15 +241,77 @@ func ProbeConnectedDocker(ctx context.Context) Result {
 	return parseDockerProbeOutput(string(out), latency, timeoutCtx.Err(), err)
 }
 
+var probeImageBuildMu sync.Mutex
+
+const probeImageBuildTimeout = 5 * time.Minute
+
 func dockerProbeReady(ctx context.Context) (bool, string) {
 	if !HasDocker() {
 		return false, "docker unavailable"
 	}
-	cmd := osexec.CommandContext(ctx, "docker", "image", "inspect", DefaultProbeImage)
-	if err := cmd.Run(); err != nil {
-		return false, "probe image missing: run `just docker-opencode-probe`"
+	if dockerImageExists(ctx, DefaultProbeImage) {
+		return true, ""
+	}
+
+	probeImageBuildMu.Lock()
+	defer probeImageBuildMu.Unlock()
+
+	if dockerImageExists(ctx, DefaultProbeImage) {
+		return true, ""
+	}
+	if err := buildProbeImage(ctx); err != nil {
+		return false, fmt.Sprintf("docker image build failed: %v", err)
 	}
 	return true, ""
+}
+
+func dockerImageExists(ctx context.Context, image string) bool {
+	cmd := osexec.CommandContext(ctx, "docker", "image", "inspect", image)
+	return cmd.Run() == nil
+}
+
+// buildProbeImage materializes the embedded Docker build context into a
+// temporary directory and builds DefaultProbeImage.
+func buildProbeImage(ctx context.Context) error {
+	tmpDir, err := os.MkdirTemp("", "vpngate-oc-probe-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	err = fs.WalkDir(opencodeprobe.Files, ".", func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		data, readErr := opencodeprobe.Files.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		return os.WriteFile(filepath.Join(tmpDir, filepath.Base(path)), data, 0o644)
+	})
+	if err != nil {
+		return err
+	}
+
+	buildCtx, cancel := context.WithTimeout(ctx, probeImageBuildTimeout)
+	defer cancel()
+
+	cmd := osexec.CommandContext(buildCtx, "docker", "build", "-t", DefaultProbeImage, tmpDir)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if len(msg) > 200 {
+			msg = msg[len(msg)-200:]
+		}
+		if msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+		return err
+	}
+	return nil
 }
 
 func parseDockerProbeOutput(outStr string, latency int, ctxErr error, runErr error) Result {

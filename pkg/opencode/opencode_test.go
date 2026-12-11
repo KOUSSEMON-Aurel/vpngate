@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+
+	opencodeprobe "github.com/davegallant/vpngate/docker/opencode-probe"
 )
 
 func TestProbeEndpointUsable(t *testing.T) {
@@ -212,5 +214,13 @@ func TestParseDockerProbeOutput(t *testing.T) {
 			assert.Contains(t, res.Detail, tt.contains)
 			assert.Equal(t, 12, res.LatencyMs)
 		})
+	}
+}
+
+func TestEmbeddedProbeContext(t *testing.T) {
+	for _, name := range []string{"Dockerfile", "probe.ts", "probe_body.json"} {
+		data, err := opencodeprobe.Files.ReadFile(name)
+		assert.NoError(t, err)
+		assert.NotEmpty(t, data)
 	}
 }

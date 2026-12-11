@@ -619,9 +619,18 @@ var tunnelHealthEndpoints = []string{
 var tunnelHealthCheck = realTunnelHealthCheck
 
 // realTunnelHealthCheck is the production probe behind tunnelHealthCheck.
+// DisableKeepAlives ensures each probe opens a fresh TCP connection over the
+// current tunnel interface instead of reusing stale pooled connections from a
+// torn-down tun0 interface in http.DefaultTransport.
 func realTunnelHealthCheck() error {
 	ctx, cancel := context.WithTimeout(context.Background(), tunnelHealthTimeout)
 	defer cancel()
+
+	client := &http.Client{
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+		},
+	}
 
 	var wg sync.WaitGroup
 	firstErr := make(chan error, len(tunnelHealthEndpoints))
@@ -637,7 +646,7 @@ func realTunnelHealthCheck() error {
 				firstErr <- err
 				return
 			}
-			resp, err := (&http.Client{}).Do(req)
+			resp, err := client.Do(req)
 			if resp != nil {
 				_ = resp.Body.Close()
 			}
@@ -658,7 +667,12 @@ func realTunnelHealthCheck() error {
 		return nil
 	default:
 	}
-	return errors.New("no response from any endpoint")
+	select {
+	case err := <-firstErr:
+		return fmt.Errorf("no response from any endpoint (%w)", err)
+	default:
+		return errors.New("no response from any endpoint")
+	}
 }
 
 // tunnelHealth controls the live-tunnel watchdog from a single owner.
@@ -751,9 +765,15 @@ type ipwhoResult struct {
 	City        string `json:"city"`
 }
 
-// geoClient is shared by the tunnel checks (verifyTunnel and the health
+// geoHTTPClient is shared by the tunnel checks (verifyTunnel and the health
 // monitor both need a client; a slow response must never block the other).
-var geoHTTPClient = &http.Client{Timeout: 20 * time.Second}
+// DisableKeepAlives avoids reusing stale pooled sockets across tunnel switches.
+var geoHTTPClient = &http.Client{
+	Timeout: 20 * time.Second,
+	Transport: &http.Transport{
+		DisableKeepAlives: true,
+	},
+}
 
 // verifyTunnel performs an end-to-end check once a tunnel is up: an HTTPS
 // fetch that exercises DNS resolution and egress through the tunnel, the
